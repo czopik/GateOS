@@ -309,6 +309,19 @@ void LedController::rebuildStrip() {
       case 18: controller = &FastLED.addLeds<WS2812B, 18, GRB>(leds, count); break;
       case 19: controller = &FastLED.addLeds<WS2812B, 19, GRB>(leds, count); break;
       case 21: controller = &FastLED.addLeds<WS2812B, 21, GRB>(leds, count); break;
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+      // ESP32-S3: GPIO22-25 do not exist, GPIO26-37 are used by flash/PSRAM
+      // on N16R8 boards.  Keep only pins that are safe on the S3.
+      case 38: controller = &FastLED.addLeds<WS2812B, 38, GRB>(leds, count); break;
+      case 39: controller = &FastLED.addLeds<WS2812B, 39, GRB>(leds, count); break;
+      case 40: controller = &FastLED.addLeds<WS2812B, 40, GRB>(leds, count); break;
+      case 41: controller = &FastLED.addLeds<WS2812B, 41, GRB>(leds, count); break;
+      case 42: controller = &FastLED.addLeds<WS2812B, 42, GRB>(leds, count); break;
+      case 45: controller = &FastLED.addLeds<WS2812B, 45, GRB>(leds, count); break;
+      case 46: controller = &FastLED.addLeds<WS2812B, 46, GRB>(leds, count); break;
+      case 47: controller = &FastLED.addLeds<WS2812B, 47, GRB>(leds, count); break;
+      case 48: controller = &FastLED.addLeds<WS2812B, 48, GRB>(leds, count); break;
+#else
       case 22: controller = &FastLED.addLeds<WS2812B, 22, GRB>(leds, count); break;
       case 23: controller = &FastLED.addLeds<WS2812B, 23, GRB>(leds, count); break;
       case 25: controller = &FastLED.addLeds<WS2812B, 25, GRB>(leds, count); break;
@@ -316,6 +329,7 @@ void LedController::rebuildStrip() {
       case 27: controller = &FastLED.addLeds<WS2812B, 27, GRB>(leds, count); break;
       case 32: controller = &FastLED.addLeds<WS2812B, 32, GRB>(leds, count); break;
       case 33: controller = &FastLED.addLeds<WS2812B, 33, GRB>(leds, count); break;
+#endif
       default:
         Serial.printf("LED error: pin %d unsupported for FastLED\n", pin);
         enabled = false;

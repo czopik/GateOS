@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>GateOS - Ustawienia</title>
-  <link rel="stylesheet" href="/styles.css?v=20260515a">
+  <link rel="stylesheet" href="/styles.css?v=20261123f">
 </head>
 <body>
   <header class="topbar">
@@ -277,93 +277,90 @@
           <div class="accordion-header">
             <div>
               <h2>Profil ruchu bramy</h2>
-              <div class="info-row">Intuicyjne tryby i opcjonalne ustawienia zaawansowane.</div>
+              <div class="info-row">Prosty: prędkość i charakter. Techniczny: pełne parametry.</div>
             </div>
             <div class="tooltip" data-tip="Motion profile">i</div>
           </div>
           <div class="accordion-content">
-            <div class="form-grid">
-              <div class="field">
-                <label>Profil</label>
-                <select data-path="motion.profile">
-                  <option value="user">Użytkownik</option>
-                  <option value="soft">Soft</option>
-                  <option value="dynamic">Dynamic</option>
-                  <option value="industrial">Industrial</option>
-                </select>
+            <div class="field motion-mode-row">
+              <label>Tryb konfiguracji</label>
+              <div class="motion-mode-switch" id="motionModeSwitch" role="group" aria-label="Tryb konfiguracji ruchu">
+                <button type="button" data-motion-mode="simple" aria-pressed="false">Prosty</button>
+                <button type="button" data-motion-mode="custom" aria-pressed="true">Techniczny</button>
               </div>
-              <div class="field">
-                <label>Ekspert (advanced)</label>
-                <label class="switch">
-                  <input type="checkbox" data-path="motion.expert">
-                  <span class="slider"></span>
-                </label>
-              </div>
-              <div class="field">
-                <label>Prędkość otwierania</label>
-                <select data-path="motion.ui.speedOpen">
-                  <option value="slow">Wolna</option>
-                  <option value="normal">Normalna</option>
-                  <option value="fast">Szybka</option>
-                </select>
-              </div>
-              <div class="field">
-                <label>Prędkość zamykania</label>
-                <select data-path="motion.ui.speedClose">
-                  <option value="slow">Wolna</option>
-                  <option value="normal">Normalna</option>
-                  <option value="fast">Szybka</option>
-                </select>
-              </div>
-              <div class="field">
-                <label>Łagodność startu</label>
-                <select data-path="motion.ui.accelSmoothness">
-                  <option value="soft">Miękki</option>
-                  <option value="normal">Normalny</option>
-                  <option value="dynamic">Dynamiczny</option>
-                </select>
-              </div>
-              <div class="field">
-                <label>Łagodność hamowania</label>
-                <select data-path="motion.ui.decelSmoothness">
-                  <option value="soft">Miękki</option>
-                  <option value="normal">Normalny</option>
-                  <option value="dynamic">Dynamiczny</option>
-                </select>
-              </div>
-              <div class="field">
-                <label>Kiedy zwalniać</label>
-                <select data-path="motion.ui.slowdownDistance">
-                  <option value="close">Blisko końca</option>
-                  <option value="normal">Normalnie</option>
-                  <option value="early">Wcześnie</option>
-                </select>
-              </div>
-              <div class="field">
-                <label>Siła hamowania</label>
-                <select data-path="motion.ui.brakingFeel">
-                  <option value="soft">Delikatna</option>
-                  <option value="normal">Normalna</option>
-                  <option value="strong">Mocna</option>
-                </select>
-              </div>
+              <input type="hidden" data-path="motion.mode" id="motionModeInput" value="custom">
+              <div class="error-msg"></div>
+              <small id="motionModeHint">Prosty ustawia prędkość w % i charakter; techniczny edytuje surowe parametry.</small>
             </div>
+
+            <div id="motionSimplePanel" class="motion-simple-panel hidden">
+              <div class="form-grid">
+                <div class="field">
+                  <label>Prędkość otwierania <span class="motion-pct" id="simpleOpenPct">60%</span></label>
+                  <input type="range" min="10" max="100" step="5" value="60" data-type="int" data-path="motion.simple.speedPctOpen" id="simpleSpeedOpen">
+                  <div class="range-meta"><span>10%</span><span id="simpleOpenRaw">216 j.u.</span><span>100%</span></div>
+                  <div class="error-msg"></div>
+                </div>
+                <div class="field">
+                  <label>Osobne ustawienia zamykania</label>
+                  <label class="switch">
+                    <input type="checkbox" data-path="motion.simple.separateClose" id="simpleSeparateClose">
+                    <span class="slider"></span>
+                  </label>
+                  <div class="error-msg"></div>
+                </div>
+                <div class="field" id="simpleCloseField">
+                  <label>Prędkość zamykania <span class="motion-pct" id="simpleClosePct">60%</span></label>
+                  <input type="range" min="10" max="100" step="5" value="60" data-type="int" data-path="motion.simple.speedPctClose" id="simpleSpeedClose">
+                  <div class="range-meta"><span>10%</span><span id="simpleCloseRaw">216 j.u.</span><span>100%</span></div>
+                  <div class="error-msg"></div>
+                </div>
+              </div>
+
+              <div class="field">
+                <label>Charakterystyka ruchu</label>
+                <div class="motion-character-cards" id="motionCharacterCards">
+                  <button type="button" class="character-card" data-character="soft" aria-pressed="false">
+                    <strong>Łagodny</strong>
+                    <span>rampa 12% D • zwalnianie 12% D • siła 45%</span>
+                  </button>
+                  <button type="button" class="character-card" data-character="balanced" aria-pressed="false">
+                    <strong>Zrównoważony</strong>
+                    <span>rampa 9% D • zwalnianie 9% D • siła 60%</span>
+                  </button>
+                  <button type="button" class="character-card" data-character="dynamic" aria-pressed="false">
+                    <strong>Dynamiczny</strong>
+                    <span>rampa 6% D • zwalnianie 6% D • siła 75%</span>
+                  </button>
+                </div>
+                <input type="hidden" data-path="motion.simple.character" id="motionCharacterInput" value="balanced">
+                <div class="error-msg"></div>
+              </div>
+
+              <div class="motion-simple-summary" id="motionSimpleSummary"></div>
+              <small>Podgląd faz poniżej pochodzi z ostatnio zapisanego profilu (motion.effective z API).</small>
+            </div>
+
             <div id="motionAdvancedPanel" class="form-grid hidden">
               <div class="field">
                 <label>Max speed open</label>
                 <input type="number" data-type="int" data-path="motion.advanced.maxSpeedOpen">
+                <div class="error-msg"></div>
               </div>
               <div class="field">
                 <label>Max speed close</label>
                 <input type="number" data-type="int" data-path="motion.advanced.maxSpeedClose">
+                <div class="error-msg"></div>
               </div>
               <div class="field">
                 <label>Min speed</label>
                 <input type="number" data-type="int" data-path="motion.advanced.minSpeed">
+                <div class="error-msg"></div>
               </div>
               <div class="field">
                 <label>Ramp open (value)</label>
-                <input type="number" step="0.1" data-type="float" data-path="motion.advanced.rampOpen.value">
+                <input type="number" step="0.01" data-type="float" data-path="motion.advanced.rampOpen.value">
+                <div class="error-msg"></div>
               </div>
               <div class="field">
                 <label>Ramp open mode</label>
@@ -371,10 +368,12 @@
                   <option value="distance">Distance</option>
                   <option value="time">Time</option>
                 </select>
+                <div class="error-msg"></div>
               </div>
               <div class="field">
                 <label>Ramp close (value)</label>
-                <input type="number" step="0.1" data-type="float" data-path="motion.advanced.rampClose.value">
+                <input type="number" step="0.01" data-type="float" data-path="motion.advanced.rampClose.value">
+                <div class="error-msg"></div>
               </div>
               <div class="field">
                 <label>Ramp close mode</label>
@@ -382,18 +381,22 @@
                   <option value="distance">Distance</option>
                   <option value="time">Time</option>
                 </select>
+                <div class="error-msg"></div>
               </div>
               <div class="field">
                 <label>Braking start open (m)</label>
-                <input type="number" step="0.1" data-type="float" data-path="motion.advanced.braking.startDistanceOpen">
+                <input type="number" step="0.01" data-type="float" data-path="motion.advanced.braking.startDistanceOpen">
+                <div class="error-msg"></div>
               </div>
               <div class="field">
                 <label>Braking start close (m)</label>
-                <input type="number" step="0.1" data-type="float" data-path="motion.advanced.braking.startDistanceClose">
+                <input type="number" step="0.01" data-type="float" data-path="motion.advanced.braking.startDistanceClose">
+                <div class="error-msg"></div>
               </div>
               <div class="field">
                 <label>Braking force</label>
                 <input type="number" data-type="int" data-path="motion.advanced.braking.force">
+                <div class="error-msg"></div>
               </div>
               <div class="field">
                 <label>Braking mode</label>
@@ -402,15 +405,60 @@
                   <option value="active">Active</option>
                   <option value="hold">Hold</option>
                 </select>
+                <div class="error-msg"></div>
               </div>
             </div>
+
             <div class="section-actions">
               <button class="btn ghost" id="motionOpenBtn" type="button">Test OPEN</button>
               <button class="btn ghost" id="motionStopBtn" type="button">Test STOP</button>
               <button class="btn ghost" id="motionCloseBtn" type="button">Test CLOSE</button>
             </div>
             <div class="info-row" id="motionDerived"></div>
-            <small>Tryb wysoki poziom mapuje ustawienia na rampy/hamowanie automatycznie.</small>
+
+            <div class="motion-preview" id="motionPreview" hidden>
+              <div class="motion-preview-head">
+                <h3>Podgląd faz ruchu</h3>
+                <span class="motion-preview-badge" id="motionPreviewBadge">—</span>
+              </div>
+              <div class="phase-legend">
+                <span><i class="lg-start"></i>rozpędzanie</span>
+                <span><i class="lg-ride"></i>jazda</span>
+                <span><i class="lg-decel"></i>zwalnianie</span>
+                <span><i class="lg-overlap"></i>kolizja stref</span>
+                <span><i class="lg-nom"></i>punkt nominalny</span>
+              </div>
+              <div class="phase-row" data-phase-dir="open">
+                <div class="phase-row-head">
+                  <strong>Otwieranie</strong>
+                  <span class="phase-summary" data-phase-summary="open">—</span>
+                </div>
+                <div class="phase-track" data-phase-track="open">
+                  <div class="phase-seg phase-start" data-phase-seg="start"></div>
+                  <div class="phase-seg phase-ride" data-phase-seg="ride"></div>
+                  <div class="phase-seg phase-decel" data-phase-seg="decel"></div>
+                  <div class="phase-overlap" data-phase-seg="overlap"></div>
+                  <div class="phase-marker" data-phase-seg="marker"></div>
+                </div>
+              </div>
+              <div class="phase-row" data-phase-dir="close">
+                <div class="phase-row-head">
+                  <strong>Zamykanie</strong>
+                  <span class="phase-summary" data-phase-summary="close">—</span>
+                </div>
+                <div class="phase-track" data-phase-track="close">
+                  <div class="phase-seg phase-start" data-phase-seg="start"></div>
+                  <div class="phase-seg phase-ride" data-phase-seg="ride"></div>
+                  <div class="phase-seg phase-decel" data-phase-seg="decel"></div>
+                  <div class="phase-overlap" data-phase-seg="overlap"></div>
+                  <div class="phase-marker" data-phase-seg="marker"></div>
+                </div>
+              </div>
+              <div class="motion-preview-msgs" id="motionPreviewMsgs"></div>
+              <div class="motion-preview-note" id="motionPreviewNote">Podgląd z API (effective). Bez pomiaru prędkości d_stop nie jest doliczane — wartości hamowania są szacunkowe.</div>
+            </div>
+
+            <small>Tryb prosty jest przeliczany po stronie firmware; techniczny zapisuje surowe wartości.</small>
           </div>
         </div>
       </section>
@@ -954,7 +1002,8 @@
     </div>
   </div>
 
+  <script src="/motion-phase.js?v=20261123d"></script>
   <script src="/webui-core.js?v=20260515b"></script>
-  <script src="/settings.js?v=20260515c"></script>
+  <script src="/settings.js?v=20261123g"></script>
 </body>
 </html>

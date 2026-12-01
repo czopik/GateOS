@@ -431,11 +431,45 @@ void GateController::loop() {
         return;
       }
     }
+    const float requestedTarget = moveTargetPosition_;
     #if defined(DEBUG)
-    float err_m = status.targetPosition - controlPosition;
-    Serial.printf("Gate stop: err=%.1fmm pos=%.3fm target=%.3fm\n", err_m * 1000.0f, status.position, status.targetPosition);
+    float err_m = requestedTarget - controlPosition;
+    Serial.printf("Gate stop: err=%.1fmm pos=%.3fm target=%.3fm\n", err_m * 1000.0f, status.position, requestedTarget);
     #endif
-    lastFinalErrorMm = (int)lroundf((status.targetPosition - controlPosition) * 1000.0f);
+    lastFinalErrorMm = (int)lroundf((requestedTarget - controlPosition) * 1000.0f);
+
+    // A motor that reports "motion inactive" before the requested endpoint is
+    // not proof of a successful move.  This was previously treated as a normal
+    // finish (targetPosition=position, stopReason=NONE), which silently left the
+    // gate mid-travel when the hover odometer/filter diverged from controlPosition.
+    const bool opening = (state == GATE_OPENING);
+    const bool closing = (state == GATE_CLOSING);
+    const float finishTolM = 0.02f;
+    const bool endpointOpen = opening && requestedTarget >= (status.maxDistance - finishTolM);
+    const bool endpointClose = closing && requestedTarget <= finishTolM;
+    const bool endpointMove = endpointOpen || endpointClose;
+    const bool atProperLimit = (opening && limitOpenActive) || (closing && limitCloseActive);
+    const bool targetClose =
+        fabsf(requestedTarget - controlPosition) <= finishTolM &&
+        fabsf(requestedTarget - status.position) <= finishTolM;
+    float hbM = -1.0f;
+    if (motor->isHoverUart()) {
+      const HoverTelemetry& finishTel = motor->hoverTelemetry();
+      if (finishTel.lastTelMs != 0) hbM = (float)finishTel.distMm / 1000.0f;
+    }
+    // For open/close endpoint moves the physical limit is mandatory.  This
+    // prevents a plausible-looking odometer/target value from masking a stop
+    // 10-30 cm before the switch.  Intermediate goto moves use target tolerance.
+    const bool finishSuccess = endpointMove ? atProperLimit : targetClose;
+    if (!finishSuccess) {
+      Serial.printf("[GATE] finish rejected: state=%s target=%.3f ctrl=%.3f pos=%.3f hb=%.3f open=%d close=%d endpoint=%d\n",
+                    getStateString(), requestedTarget, controlPosition,
+                    status.position, hbM, limitOpenActive ? 1 : 0,
+                    limitCloseActive ? 1 : 0, endpointMove ? 1 : 0);
+      stop(GATE_STOP_TELEMETRY_STALL);
+      recordSoftFault(GATE_ERR_LIMITS_INVALID, GATE_STOP_TELEMETRY_STALL);
+      return;
+    }
 
     if (motor && motor->isHoverUart()) {
       motor->hoverDisarm();
@@ -560,6 +594,7 @@ bool GateController::startMove(GateMoveDirection dir, float target, GateState ne
   errorCode = GATE_ERR_NONE;
   status.error = errorCode;
   status.lastStopReason = GATE_STOP_NONE;
+  moveTargetPosition_ = target;
   status.targetPosition = target;
   if (motor) {
     motor->setDirection(forward);

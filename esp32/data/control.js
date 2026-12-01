@@ -713,6 +713,21 @@ function startStatusPolling() {
   state.statusFullTimer = setInterval(fetchFull, fullPollMs);
 }
 
+// Silent-death detection: the firmware pushes status at least every ~1 s, so
+// no message for 8 s means the socket is dead even if the browser thinks it is
+// open.  Drop it, fall back to HTTP polling and reconnect.
+const wsStaleMs = 8000;
+setInterval(() => {
+  if (document.hidden || !state.ws || !state.wsConnected) return;
+  if (Date.now() - (state.wsLastMsgAt || 0) <= wsStaleMs) return;
+  const dead = state.ws;
+  state.ws = null;
+  state.wsConnected = false;
+  try { dead.close(4000, 'stale'); } catch {}
+  fetchLite();
+  scheduleWsReconnect(500);
+}, 2000);
+
 async function connectWs() {
   if (document.hidden) return;
   if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
@@ -723,11 +738,15 @@ async function connectWs() {
     const ws = new WebSocket(url);
     state.ws = ws;
     ws.onopen = () => {
+      if (state.ws !== ws) return;  // stale socket from a previous connection
       state.wsConnected = true;
+      state.wsLastMsgAt = Date.now();
       state.wsFailureCount = 0;
       state.wsReconnectDelayMs = wsReconnectBaseMs;
     };
     ws.onmessage = (evt) => {
+      if (state.ws !== ws) return;
+      state.wsLastMsgAt = Date.now();
       try {
         const msg = JSON.parse(evt.data);
         if (msg.type === 'status') updateUI(msg.data);
@@ -735,7 +754,10 @@ async function connectWs() {
     };
     ws.onerror = () => {};
     ws.onclose = (event) => {
-      if (state.ws === ws) state.ws = null;
+      // An old socket closing after a new one opened must not flip the state
+      // of the new connection (that made polling and WS run at the same time).
+      if (state.ws !== ws) return;
+      state.ws = null;
       state.wsConnected = false;
 
       const rapidFailure = event.code === 1006 || event.code === 1007 || event.code === 1002 || event.wasClean === false;

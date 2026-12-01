@@ -536,6 +536,10 @@ void WebServerManager::setupRoutes() {
 
   server.on("/api/config", HTTP_GET, [this](AsyncWebServerRequest *request){
     if (!isAuthorized(request)) { sendUnauthorized(request); return; }
+    if (request->url() != "/api/config") {
+      request->send(404, "application/json", "{\"status\":\"not_found\"}");
+      return;
+    }
     String err;
     if (!cfg->ensureDefaultConfigExists(&err)) {
       request->send(500, "application/json", String("{\"status\":\"error\",\"error\":\"") + err + "\"}");
@@ -545,14 +549,59 @@ void WebServerManager::setupRoutes() {
       request->send(500, "application/json", "{\"status\":\"error\",\"error\":\"config_missing\"}");
       return;
     }
-    request->send(200, "application/json", cfg->toApiJson(true));
+    request->send(200, "application/json", cfg->toApiJson(true, true));
   });
 
+
+  // IMPORTANT: register /api/config/validate BEFORE /api/config.
+  // ESPAsyncWebServer matches callback URIs by prefix (WebHandlerImpl.h:
+  // request->url().startsWith(_uri + "/")), so a /api/config handler registered
+  // first would swallow /api/config/validate and — for POST — SAVE the config
+  // instead of doing a dry-run validation.
+  server.on("/api/config/validate", HTTP_POST, [this](AsyncWebServerRequest *request){
+    finishBodyRequest(request);
+  }, NULL, [this](AsyncWebServerRequest* request, uint8_t *data, size_t len, size_t index, size_t total){
+    if (!isAuthorized(request)) return;  // 401 is sent once, by finishBodyRequest()
+    if (request->url() != "/api/config/validate") {
+      request->send(404, "application/json", "{\"status\":\"not_found\"}");
+      return;
+    }
+    BodyBuffer* buf = appendBodyChunk(request, data, len, index, total);
+    if (!buf) return;
+    if (index + len != total) return;
+    ConfigLock cfgLock;  // serialise with config.load()/save() in other tasks
+
+    String head = buf->body.length() > 80 ? buf->body.substring(0, 80) : buf->body;
+#if defined(GATE_DEBUG_CONFIG)
+    Serial.printf("[validate] total=%u head=%s\n", (unsigned)total, head.c_str());
+#endif
+
+    DynamicJsonDocument doc(CONFIG_JSON_CAPACITY);
+    if (!parseJsonBody(request, doc, "api_config_validate")) {
+      request->send(400, "application/json", "{\"status\":\"bad_json\"}");
+      return;
+    }
+    JsonVariantConst root = doc.as<JsonVariantConst>();
+    JsonVariantConst wrapped = doc["config"];
+    if (wrapped.is<JsonObjectConst>()) {
+      root = wrapped;
+    }
+    String err;
+    if (!cfg->validate(root, err)) {
+      sendSchemaError(request, err);
+      return;
+    }
+    request->send(200, "application/json", "{\"status\":\"ok\"}");
+  });
 
   server.on("/api/config", HTTP_PUT, [this](AsyncWebServerRequest *request){
     finishBodyRequest(request);
   }, NULL, [this](AsyncWebServerRequest* request, uint8_t *data, size_t len, size_t index, size_t total){
     if (!isAuthorized(request)) return;  // 401 is sent once, by finishBodyRequest()
+    if (request->url() != "/api/config") {
+      request->send(404, "application/json", "{\"status\":\"not_found\"}");
+      return;
+    }
     BodyBuffer* buf = appendBodyChunk(request, data, len, index, total);
     if (!buf) return;
     if (index + len != total) return;
@@ -610,6 +659,10 @@ void WebServerManager::setupRoutes() {
     finishBodyRequest(request);
   }, NULL, [this](AsyncWebServerRequest* request, uint8_t *data, size_t len, size_t index, size_t total){
     if (!isAuthorized(request)) return;  // 401 is sent once, by finishBodyRequest()
+    if (request->url() != "/api/config") {
+      request->send(404, "application/json", "{\"status\":\"not_found\"}");
+      return;
+    }
     BodyBuffer* buf = appendBodyChunk(request, data, len, index, total);
     if (!buf) return;
     if (index + len != total) return;
@@ -696,45 +749,23 @@ void WebServerManager::setupRoutes() {
     request->send(200, "application/json", "{\"status\":\"ok\",\"apply\":\"scheduled\"}");
   });
 
-  server.on("/api/config/validate", HTTP_POST, [this](AsyncWebServerRequest *request){
-    finishBodyRequest(request);
-  }, NULL, [this](AsyncWebServerRequest* request, uint8_t *data, size_t len, size_t index, size_t total){
-    if (!isAuthorized(request)) return;  // 401 is sent once, by finishBodyRequest()
-    BodyBuffer* buf = appendBodyChunk(request, data, len, index, total);
-    if (!buf) return;
-    if (index + len != total) return;
-    ConfigLock cfgLock;  // serialise with config.load()/save() in other tasks
-
-    String head = buf->body.length() > 80 ? buf->body.substring(0, 80) : buf->body;
-#if defined(GATE_DEBUG_CONFIG)
-    Serial.printf("[validate] total=%u head=%s\n", (unsigned)total, head.c_str());
-#endif
-
-    DynamicJsonDocument doc(CONFIG_JSON_CAPACITY);
-    if (!parseJsonBody(request, doc, "api_config_validate")) {
-      request->send(400, "application/json", "{\"status\":\"bad_json\"}");
-      return;
-    }
-    JsonVariantConst root = doc.as<JsonVariantConst>();
-    JsonVariantConst wrapped = doc["config"];
-    if (wrapped.is<JsonObjectConst>()) {
-      root = wrapped;
-    }
-    String err;
-    if (!cfg->validate(root, err)) {
-      sendSchemaError(request, err);
-      return;
-    }
-    request->send(200, "application/json", "{\"status\":\"ok\"}");
-  });
+  // /api/config/validate is registered above, before /api/config handlers.
+  // Do not move it below them: ESPAsyncWebServer prefix matching would let
+  // POST /api/config save the config instead of validating it.
 
   server.on("/api/motion/profile", HTTP_GET, [this](AsyncWebServerRequest *request){
     if (!isAuthorized(request)) { sendUnauthorized(request); return; }
     ConfigLock cfgLock;
-    StaticJsonDocument<768> doc;
+    StaticJsonDocument<1536> doc;
     JsonObject motion = doc.createNestedObject("motion");
     motion["profile"] = cfg->motionConfig.profile;
     motion["expert"] = cfg->motionConfig.expert;
+    motion["mode"] = cfg->motionConfig.mode;
+    JsonObject simple = motion.createNestedObject("simple");
+    simple["speedPctOpen"] = cfg->motionConfig.simple.speedPctOpen;
+    simple["speedPctClose"] = cfg->motionConfig.simple.speedPctClose;
+    simple["separateClose"] = cfg->motionConfig.simple.separateClose;
+    simple["character"] = cfg->motionConfig.simple.character;
     JsonObject ui = motion.createNestedObject("ui");
     ui["speedOpen"] = cfg->motionConfig.ui.speedOpen;
     ui["speedClose"] = cfg->motionConfig.ui.speedClose;
@@ -758,6 +789,8 @@ void WebServerManager::setupRoutes() {
     braking["startDistanceClose"] = advCfg.braking.startDistanceClose;
     braking["force"] = advCfg.braking.force;
     braking["mode"] = advCfg.braking.mode;
+    JsonObject effective = motion.createNestedObject("effective");
+    cfg->buildMotionEffectiveJson(effective);
     sendJson(request, doc);
   });
 

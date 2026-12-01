@@ -293,7 +293,11 @@
         headers['Content-Type'] = 'application/json';
       }
 
-      const timeoutMs = reqOptions.timeoutMs === undefined ? defaultTimeoutMs : reqOptions.timeoutMs;
+      let timeoutMs = reqOptions.timeoutMs === undefined ? defaultTimeoutMs : reqOptions.timeoutMs;
+      const method = String(reqOptions.method || 'GET').toUpperCase();
+      // Writes go to flash on the device; a short client timeout reported
+      // "save error" while the save was still running and invited retries.
+      if (method !== 'GET' && timeoutMs > 0 && timeoutMs < 10000) timeoutMs = 10000;
       const timeoutId = timeoutMs > 0
         ? setTimeout(() => controller.abort('timeout'), timeoutMs)
         : null;
@@ -468,8 +472,13 @@
     }
 
     function onShow(reason) {
+      // Only a show that follows a real hide counts; lastHiddenAt is consumed
+      // here, so repeated show events (visibilitychange + pageshow) do not
+      // tear down a healthy WebSocket and re-fetch full status every time.
+      if (!lastHiddenAt) return;
       const shownAt = nowMs();
-      const sleptMs = lastHiddenAt ? shownAt - lastHiddenAt : 0;
+      const sleptMs = shownAt - lastHiddenAt;
+      lastHiddenAt = 0;
       if (typeof handlers.onShow === 'function') handlers.onShow({ reason, shownAt, sleptMs });
       if (sleptMs > 1500 && typeof handlers.onWake === 'function') handlers.onWake({ reason, shownAt, sleptMs });
     }
@@ -486,12 +495,12 @@
 
     listen(global, 'pagehide', () => onHide('pagehide'));
     listen(global, 'pageshow', (event) => {
-      onShow('pageshow');
-      if (event.persisted && typeof handlers.onWake === 'function') {
-        handlers.onWake({ reason: 'pageshow', persisted: true, shownAt: nowMs(), sleptMs: lastHiddenAt ? nowMs() - lastHiddenAt : 0 });
+      // bfcache restore: page was frozen, sockets are dead -> real wake.
+      if (event.persisted) {
+        if (!lastHiddenAt) lastHiddenAt = nowMs() - 2000;
+        onShow('pageshow');
       }
     });
-    listen(global, 'focus', () => onShow('focus'));
     listen(global, 'online', () => {
       if (typeof handlers.onOnline === 'function') handlers.onOnline({ reason: 'online' });
     });
@@ -738,6 +747,97 @@
 
     registry.set(key, api);
     return api;
+  }
+
+  // ---- Shared status banner: API/connection problems + device hints --------
+  // Observes every /api/ fetch on every page, so errors are never silent.
+  const bannerPriority = { auth: 4, offline: 3, crash: 2, homing: 2, info: 1 };
+  const bannerState = { el: null, kind: '', timer: null, failures: 0 };
+
+  function ensureBanner() {
+    if (bannerState.el || !global.document || !document.body) return bannerState.el;
+    const el = document.createElement('div');
+    el.id = 'gateosBanner';
+    el.setAttribute('role', 'status');
+    el.style.cssText = 'position:fixed;left:50%;top:10px;transform:translateX(-50%);z-index:9999;' +
+      'max-width:min(92vw,640px);padding:10px 14px;border-radius:10px;font:14px/1.35 system-ui,sans-serif;' +
+      'box-shadow:0 6px 24px rgba(0,0,0,.35);display:none;cursor:pointer;color:#fff';
+    el.addEventListener('click', () => { el.style.display = 'none'; bannerState.kind = ''; });
+    document.body.appendChild(el);
+    bannerState.el = el;
+    return el;
+  }
+
+  function showBanner(kind, text, autoHideMs) {
+    const el = ensureBanner();
+    if (!el) return;
+    if (bannerState.kind && (bannerPriority[bannerState.kind] || 0) > (bannerPriority[kind] || 0)) return;
+    const colors = { auth: '#b3261e', offline: '#b3261e', crash: '#a15c00', homing: '#1f5fa8', info: '#2f6f3e' };
+    el.style.background = colors[kind] || '#333';
+    el.textContent = text;
+    el.style.display = 'block';
+    bannerState.kind = kind;
+    if (bannerState.timer) clearTimeout(bannerState.timer);
+    bannerState.timer = autoHideMs ? setTimeout(() => hideBanner(kind), autoHideMs) : null;
+  }
+
+  function hideBanner(kind) {
+    if (!bannerState.el || (kind && bannerState.kind !== kind)) return;
+    bannerState.el.style.display = 'none';
+    bannerState.kind = '';
+  }
+
+  function inspectApiJson(url, res) {
+    if (!(res.status === 409 || res.status === 202 || (res.ok && /\/api\/status(\?|$)/.test(url)))) return;
+    res.clone().json().then((d) => {
+      if (!d || typeof d !== 'object') return;
+      if (res.status === 409 && d.error === 'gate_moving') {
+        showBanner('info', 'Brama jest w ruchu - zapis bedzie mozliwy po jej zatrzymaniu.', 6000);
+      } else if (res.status === 202 && d.status === 'homing_started') {
+        showBanner('homing', 'Pozycja byla nieznana - brama jedzie powoli do krancowki OTWARCIA (kalibracja).', 15000);
+      } else if (d.homing) {
+        if (d.homing.reason === 'wait_user_command' && d.homing.positionCertain === false) {
+          showBanner('homing', 'Pozycja bramy nieznana (po restarcie). Nacisnij Otworz lub pilota - brama skalibruje sie jadac powoli do otwarcia.');
+        } else {
+          hideBanner('homing');
+        }
+        const rt = d.runtime || {};
+        if (rt.resetReason === 'panic' && typeof rt.uptimeMs === 'number' && rt.uptimeMs < 600000) {
+          showBanner('crash', `Sterownik zrestartowal sie po bledzie ${Math.round(rt.uptimeMs / 60000)} min temu (szczegoly: /api/diagnostics).`, 20000);
+        }
+      }
+    }).catch(() => {});
+  }
+
+  if (typeof global.fetch === 'function' && !global.__gateosFetchWrapped) {
+    global.__gateosFetchWrapped = true;
+    const originalFetch = global.fetch.bind(global);
+    global.fetch = function gateosFetch(input, init) {
+      const url = typeof input === 'string' ? input : ((input && input.url) || '');
+      const promise = originalFetch(input, init);
+      if (url.indexOf('/api/') === -1) return promise;
+      return promise.then((res) => {
+        bannerState.failures = 0;
+        if (res.status === 401) {
+          showBanner('auth', 'Brak lub bledny token API. Wpisz token w Ustawienia -> Bezpieczenstwo.');
+        } else {
+          hideBanner('auth');
+          hideBanner('offline');
+        }
+        inspectApiJson(url, res);
+        return res;
+      }, (err) => {
+        // Deliberate cancellations are not connection problems.
+        const reason = (err && err.name !== 'AbortError') ? '' : String(err && err.message || err || '');
+        const cancelled = err === 'replaced_request' || err === 'external_abort' || err === 'page_hidden' ||
+          /replaced_request|external_abort|page_hidden/.test(reason);
+        if (!cancelled && !document.hidden) {
+          bannerState.failures += 1;
+          if (bannerState.failures >= 3) showBanner('offline', 'Brak polaczenia z brama - ponawiam...');
+        }
+        throw err;
+      });
+    };
   }
 
   global.GateOSWeb = {

@@ -242,6 +242,13 @@ struct MotionUiConfig {
   String brakingFeel = "normal";      // soft | normal | strong
 };
 
+struct MotionSimpleConfig {
+  int speedPctOpen = 60;       // % of drive max (hoverUart.maxSpeed / pwmMax)
+  int speedPctClose = 60;
+  bool separateClose = false;
+  String character = "balanced"; // soft | balanced | dynamic
+};
+
 struct MotionAdvancedConfig {
   int maxSpeedOpen = 180;
   int maxSpeedClose = 180;
@@ -254,6 +261,8 @@ struct MotionAdvancedConfig {
 struct MotionConfig {
   String profile = "user"; // user | soft | dynamic | industrial
   bool expert = false;
+  String mode = "custom";  // simple | custom; missing in old configs means migrate
+  MotionSimpleConfig simple;
   MotionUiConfig ui;
   MotionAdvancedConfig advanced;
 };
@@ -312,7 +321,8 @@ public:
 
   // Serialize/deserialize JSON for web UI
   String toJson();
-  String toApiJson(bool redactSecrets = false);
+  String toApiJson(bool redactSecrets = false, bool includeEffective = false);
+  void buildMotionEffectiveJson(JsonObject out) const;
   bool fromJson(const String& json);
   bool fromJsonVariant(JsonVariantConst root);
   bool validate(JsonVariantConst root, String& error);
@@ -354,7 +364,9 @@ private:
   bool pendingSave = false;
   unsigned long pendingSaveAtMs = 0;
   unsigned long lastDeferredAttemptMs = 0;
+  bool motionConfigNeedsPersist = false;
   bool readConfigFileToDoc(DynamicJsonDocument& doc, String& error);
+  void normalizeMotionConfig(bool modeProvided);
   void buildJson(JsonDocument& doc) const;
   void buildJson(JsonDocument& doc, bool redactSecrets) const;
   bool saveInternal(String* error, bool force);

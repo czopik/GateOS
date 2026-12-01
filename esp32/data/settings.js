@@ -6,6 +6,8 @@ const scheduler = core.createScheduler();
 const inputs = Array.from(document.querySelectorAll('[data-path]'));
 const inputByPath = new Map(inputs.map((input) => [input.dataset.path, input]));
 const dirtyBar = document.getElementById('dirtyBar');
+const pageEl = document.querySelector('.page');
+const rawFloatValues = new WeakMap();
 const toast = document.getElementById('toast');
 const confirmModal = document.getElementById('confirmModal');
 const confirmText = document.getElementById('confirmText');
@@ -17,8 +19,25 @@ const ledSegmentsInput = document.getElementById('ledSegments');
 const gateZeroBtn = document.getElementById('gateZeroBtn');
 const gateMaxBtn = document.getElementById('gateMaxBtn');
 const motionAdvancedPanel = document.getElementById('motionAdvancedPanel');
-const motionExpertCheckbox = document.querySelector('[data-path="motion.expert"]');
+const motionSimplePanel = document.getElementById('motionSimplePanel');
+const motionModeSwitch = document.getElementById('motionModeSwitch');
+const motionModeInput = document.getElementById('motionModeInput');
 const motionDerived = document.getElementById('motionDerived');
+const motionPreview = document.getElementById('motionPreview');
+const motionPreviewBadge = document.getElementById('motionPreviewBadge');
+const motionPreviewMsgs = document.getElementById('motionPreviewMsgs');
+const motionPreviewNote = document.getElementById('motionPreviewNote');
+const simpleSpeedOpen = document.getElementById('simpleSpeedOpen');
+const simpleSpeedClose = document.getElementById('simpleSpeedClose');
+const simpleOpenPct = document.getElementById('simpleOpenPct');
+const simpleClosePct = document.getElementById('simpleClosePct');
+const simpleOpenRaw = document.getElementById('simpleOpenRaw');
+const simpleCloseRaw = document.getElementById('simpleCloseRaw');
+const simpleSeparateClose = document.getElementById('simpleSeparateClose');
+const simpleCloseField = document.getElementById('simpleCloseField');
+const motionCharacterCards = document.getElementById('motionCharacterCards');
+const motionCharacterInput = document.getElementById('motionCharacterInput');
+const motionSimpleSummary = document.getElementById('motionSimpleSummary');
 const motionOpenBtn = document.getElementById('motionOpenBtn');
 const motionStopBtn = document.getElementById('motionStopBtn');
 const motionCloseBtn = document.getElementById('motionCloseBtn');
@@ -42,7 +61,6 @@ let pendingConfirm = null;
 let ledStealth = false;
 let statusIntervalStarted = false;
 let statusInFlight = false;
-let statusAbort = null;
 let configCache = null;
 let configLoadPromise = null;
 let saveInFlight = false;
@@ -136,9 +154,30 @@ function setLedStealthState(value) {
   ledStealthBtn.textContent = ledStealth ? 'Wylacz stealth' : 'Stealth mode';
 }
 
+function updateDirtyBarSpace() {
+  if (!pageEl) return;
+  if (!dirty || !dirtyBar || dirtyBar.classList.contains('hidden')) {
+    pageEl.style.paddingBottom = '';
+    return;
+  }
+  const height = dirtyBar.offsetHeight || 0;
+  pageEl.style.paddingBottom = `${height + 24}px`;
+}
+
 function setDirty(value) {
   dirty = value;
   dirtyBar.classList.toggle('hidden', !dirty);
+  if (dirty) {
+    // Measure after layout so a wrapped mobile bar gets its real height.
+    requestAnimationFrame(updateDirtyBarSpace);
+  } else {
+    updateDirtyBarSpace();
+  }
+}
+
+window.addEventListener('resize', updateDirtyBarSpace);
+if (typeof ResizeObserver !== 'undefined' && dirtyBar) {
+  new ResizeObserver(updateDirtyBarSpace).observe(dirtyBar);
 }
 
 function markDirty(path) {
@@ -147,22 +186,402 @@ function markDirty(path) {
   setDirty(true);
 }
 
-function toggleMotionAdvanced() {
-  if (!motionAdvancedPanel || !motionExpertCheckbox) return;
-  const expert = motionExpertCheckbox.checked;
-  motionAdvancedPanel.classList.toggle('hidden', !expert);
+const MOTION_SIMPLE = {
+  soft: { label: 'Łagodny', rampPct: 12, brakePct: 12, force: 45, minPct: 20 },
+  balanced: { label: 'Zrównoważony', rampPct: 9, brakePct: 9, force: 60, minPct: 25 },
+  dynamic: { label: 'Dynamiczny', rampPct: 6, brakePct: 6, force: 75, minPct: 30 }
+};
+
+const MOTION_ERROR_PATHS = {
+  'motion.mode_invalid': 'motion.mode',
+  'motion.simple.speedPctOpen_out_of_range': 'motion.simple.speedPctOpen',
+  'motion.simple.speedPctClose_out_of_range': 'motion.simple.speedPctClose',
+  'motion.simple.character_invalid': 'motion.simple.character',
+  'motion.maxSpeedOpen_out_of_range': 'motion.advanced.maxSpeedOpen',
+  'motion.maxSpeedClose_out_of_range': 'motion.advanced.maxSpeedClose',
+  'motion.maxSpeed_exceeds_drive_limit': 'motion.advanced.maxSpeedOpen',
+  'motion.minSpeed_out_of_range': 'motion.advanced.minSpeed',
+  'motion.rampOpen.mode_invalid': 'motion.advanced.rampOpen.mode',
+  'motion.rampClose.mode_invalid': 'motion.advanced.rampClose.mode',
+  'motion.rampOpen.value_invalid': 'motion.advanced.rampOpen.value',
+  'motion.rampClose.value_invalid': 'motion.advanced.rampClose.value',
+  'motion.ramp_too_short': 'motion.advanced.rampOpen.value',
+  'motion.ramp_too_long': 'motion.advanced.rampOpen.value',
+  'motion.ramp_time_out_of_range': 'motion.advanced.rampOpen.value',
+  'motion.braking.start_distance_invalid': 'motion.advanced.braking.startDistanceOpen',
+  'motion.braking.force_invalid': 'motion.advanced.braking.force',
+  'motion.braking.mode_invalid': 'motion.advanced.braking.mode',
+  'motion.braking.zone_too_short': 'motion.advanced.braking.startDistanceOpen',
+  'motion.braking.zone_too_long': 'motion.advanced.braking.startDistanceClose',
+  'motion.zones_sum_too_large': 'motion.advanced.braking.startDistanceOpen',
+  'motion.zones_overlap': 'motion.advanced.braking.startDistanceOpen'
+};
+
+const MOTION_ERROR_TEXT = {
+  'motion.mode_invalid': 'Wybierz tryb Prosty albo Techniczny.',
+  'motion.simple.speedPctOpen_out_of_range': 'Zakres 10–100%.',
+  'motion.simple.speedPctClose_out_of_range': 'Zakres 10–100%.',
+  'motion.simple.character_invalid': 'Wybierz charakter ruchu.',
+  'motion.maxSpeed_exceeds_drive_limit': 'Prędkość przekracza limit napędu.',
+  'motion.minSpeed_out_of_range': 'Min speed musi być mniejsze od max speed.',
+  'motion.ramp_too_short': 'Rampa krótsza niż 5 cm.',
+  'motion.ramp_too_long': 'Rampa dłuższa niż 35% trasy.',
+  'motion.ramp_time_out_of_range': 'Czas rampy poza 50–5000 ms.',
+  'motion.braking.zone_too_short': 'Strefa zwalniania krótsza niż 5 cm.',
+  'motion.braking.zone_too_long': 'Strefa zwalniania dłuższa niż 35% trasy.',
+  'motion.zones_sum_too_large': 'Start + zwalnianie zajmują ponad 75% trasy.',
+  'motion.zones_overlap': 'Strefy zachodzą na siebie.'
+};
+
+const MOTION_PREVIEW_MESSAGES = {
+  brak_kalibracji_dystansu: 'Brak kalibracji dystansu bramy — nie można narysować faz.',
+  rampa_dluzsza_niz_przejazd: 'Rampa dłuższa niż cały przejazd.',
+  strefy_koliduja: 'Strefy startu i zwalniania zachodzą na siebie.',
+  suma_stref_ponad_75_proc: 'Start + zwalnianie zajmują ponad 75% trasy.',
+  brak_strefy_zwalniania: 'Brak strefy zwalniania.',
+  brak_pomiaru_predkosci: 'Brak pomiaru prędkości — d_stop nie jest doliczane.',
+  sila_ponizej_30_proc_jest_clampowana: 'Siła < 30% — firmware użyje 30% do drogi zatrzymania.',
+  rampa_czasowa_bez_predkosci: 'Rampa czasowa — brak prędkości do przeliczenia na cm.'
+};
+
+let motionPreviewBaseBadge = '';
+let motionPreviewBaseNote = '';
+
+function motionInputValue(path, fallback) {
+  const input = inputByPath.get(path);
+  if (!input) return fallback;
+  const value = readValue(input);
+  return value === null || value === undefined ? fallback : value;
+}
+
+function motionModeValue() {
+  return motionModeInput && motionModeInput.value === 'simple' ? 'simple' : 'custom';
+}
+
+function motionDriveLimit() {
+  const type = String(motionInputValue('motor.driverType', originalConfig?.motor?.driverType || '') || '');
+  const hover = Number(motionInputValue('hoverUart.maxSpeed', originalConfig?.hoverUart?.maxSpeed ?? 0));
+  const pwm = Number(motionInputValue('motor.pwmMax', originalConfig?.motor?.pwmMax ?? 0));
+  const limit = type === 'hover_uart' ? hover : pwm;
+  return Number.isFinite(limit) && limit > 0 ? limit : 220;
+}
+
+function motionLeadFactor() {
+  const type = String(motionInputValue('motor.driverType', originalConfig?.motor?.driverType || '') || '');
+  return type === 'hover_uart' ? 1.5 : 1;
+}
+
+function motionDirty() {
+  return Array.from(dirtyFields).some(path => path.startsWith('motion.'));
+}
+
+function syncCharacterButtons() {
+  const current = motionCharacterInput ? motionCharacterInput.value : 'balanced';
+  document.querySelectorAll('#motionCharacterCards [data-character]').forEach(btn => {
+    const active = btn.dataset.character === current;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+}
+
+function updateSimpleReadout() {
+  if (!simpleSpeedOpen || !simpleSpeedClose) return;
+  const limit = motionDriveLimit();
+  const pctOpen = Number(simpleSpeedOpen.value || 60);
+  const separate = Boolean(simpleSeparateClose && simpleSeparateClose.checked);
+  const pctClose = separate ? Number(simpleSpeedClose.value || pctOpen) : pctOpen;
+  const raw = pct => Math.max(20, Math.min(limit, Math.round(limit * pct / 100)));
+  const rawOpen = raw(pctOpen);
+  const rawClose = raw(pctClose);
+  if (simpleOpenPct) simpleOpenPct.textContent = `${pctOpen}%`;
+  if (simpleClosePct) simpleClosePct.textContent = `${pctClose}%`;
+  if (simpleOpenRaw) simpleOpenRaw.textContent = `${rawOpen} j.u.`;
+  if (simpleCloseRaw) simpleCloseRaw.textContent = `${rawClose} j.u.`;
+  if (simpleCloseField) simpleCloseField.classList.toggle('is-disabled', !separate);
+  simpleSpeedClose.disabled = !separate;
+
+  const character = motionCharacterInput ? motionCharacterInput.value : 'balanced';
+  const c = MOTION_SIMPLE[character] || MOTION_SIMPLE.balanced;
+  const lead = motionLeadFactor();
+  const nominalPct = c.brakePct / (lead > 0 ? lead : 1);
+  const maxDistance = Number(motionInputValue('gate.maxDistance', originalConfig?.gate?.maxDistance ?? 0));
+  const distanceText = Number.isFinite(maxDistance) && maxDistance > 0 ? `${maxDistance.toFixed(2)} m` : 'brak D';
+  if (motionSimpleSummary) {
+    motionSimpleSummary.textContent =
+      `Otwieranie ${pctOpen}% (${rawOpen} j.u.) • ` +
+      (separate ? `zamykanie ${pctClose}% (${rawClose} j.u.)` : 'zamykanie jak otwieranie') +
+      ` • limit ${limit} j.u. • ${distanceText}\n` +
+      `${c.label}: rampa ${c.rampPct}% D, zwalnianie efektywnie ${c.brakePct}% D ` +
+      `(nominalnie ${nominalPct.toFixed(1)}% D przy ${lead}×), siła ${c.force}%, min. prędkość ${c.minPct}%.`;
+  }
+}
+
+function applyMotionModeUi(mode, options = {}) {
+  const next = mode === 'simple' ? 'simple' : 'custom';
+  if (motionModeInput && motionModeInput.value !== next) motionModeInput.value = next;
+  if (motionModeSwitch) {
+    motionModeSwitch.querySelectorAll('[data-motion-mode]').forEach(btn => {
+      const active = btn.dataset.motionMode === next;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+  }
+  motionSimplePanel?.classList.toggle('hidden', next !== 'simple');
+  motionAdvancedPanel?.classList.toggle('hidden', next !== 'custom');
+  updateSimpleReadout();
+  if (options.focus) {
+    const panel = next === 'simple' ? motionSimplePanel : motionAdvancedPanel;
+    panel?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
 }
 
 function displayMotionDerived(cfg) {
   if (!motionDerived) return;
-  const adv = cfg?.motion?.advanced;
-  if (!adv) {
-    motionDerived.textContent = '';
+  const effective = cfg?.motion?.effective;
+  if (!effective) {
+    motionDerived.textContent = 'Brak motion.effective — wymagany firmware 2D.';
     return;
   }
-  const mode = adv.braking?.mode || 'active';
-  const force = adv.braking?.force ?? 0;
-  motionDerived.textContent = `Configured: open ${adv.maxSpeedOpen}, close ${adv.maxSpeedClose}, braking ${mode} @ ${force}%`;
+  const mode = cfg?.motion?.mode === 'simple' ? 'Prosty' : 'Techniczny';
+  const braking = effective.braking || {};
+  motionDerived.textContent =
+    `Tryb: ${mode} • efektywnie max ${effective.maxSpeedOpen}/${effective.maxSpeedClose} j.u. • ` +
+    `hamowanie od ${Math.round((Number(braking.startDistanceOpen) || 0) * 100)} cm ` +
+    `(lead ${effective.leadFactor ?? 1}×, bez d_stop)`;
+}
+
+function phaseRowEls(key) {
+  const row = document.querySelector(`[data-phase-dir="${key}"]`);
+  if (!row) return null;
+  return {
+    row,
+    track: row.querySelector('[data-phase-track]'),
+    start: row.querySelector('[data-phase-seg="start"]'),
+    ride: row.querySelector('[data-phase-seg="ride"]'),
+    decel: row.querySelector('[data-phase-seg="decel"]'),
+    overlap: row.querySelector('[data-phase-seg="overlap"]'),
+    marker: row.querySelector('[data-phase-seg="marker"]'),
+    summary: row.querySelector('[data-phase-summary]')
+  };
+}
+
+function phasePct(value, D) {
+  return Math.max(0, Math.min(100, (value / D) * 100));
+}
+
+function phaseCm(value) {
+  return `${Math.round(value)} cm`;
+}
+
+function renderMotionPhaseRow(key, res, nominalCm) {
+  const els = phaseRowEls(key);
+  if (!els) return;
+  if (!res || !res.segments) {
+    if (els.summary) els.summary.textContent = '—';
+    if (els.track) els.track.style.opacity = '0.35';
+    return;
+  }
+  if (els.track) els.track.style.opacity = '1';
+  const D = res.segments.D;
+  const S = res.segments.S;
+  const Z = res.segments.Z;
+  const ride = res.segments.ride;
+  const overlap = res.segments.overlap;
+  const zNom = Number.isFinite(nominalCm) ? nominalCm : res.segments.zNom;
+  const startVisible = Math.min(S, Math.max(0, D - Z));
+  const ovVisible = Math.min(overlap, D);
+
+  if (els.start) Object.assign(els.start.style, { left: '0%', width: `${phasePct(startVisible, D)}%` });
+  if (els.ride) Object.assign(els.ride.style, { left: `${phasePct(startVisible, D)}%`, width: `${phasePct(ride, D)}%` });
+  if (els.decel) Object.assign(els.decel.style, { right: '0%', width: `${phasePct(Z, D)}%` });
+  if (els.overlap) {
+    if (overlap > 0) {
+      Object.assign(els.overlap.style, {
+        left: `${phasePct(Math.max(0, D - Z), D)}%`,
+        width: `${phasePct(ovVisible, D)}%`,
+        display: 'block'
+      });
+    } else {
+      els.overlap.style.display = 'none';
+    }
+  }
+  if (els.marker) {
+    if (zNom > 0 && zNom <= D) {
+      Object.assign(els.marker.style, { left: `${phasePct(D - zNom, D)}%`, display: 'block' });
+    } else {
+      els.marker.style.display = 'none';
+    }
+  }
+  const startPct = phasePct(S, D).toFixed(1);
+  const ridePct = phasePct(ride, D).toFixed(1);
+  const decelPct = phasePct(Z, D).toFixed(1);
+  let summary = `start ${phaseCm(S)} (${startPct}%) • jazda ${phaseCm(ride)} (${ridePct}%) • zwalnianie ${phaseCm(Z)} (${decelPct}%)`;
+  if (overlap > 0) summary += ` • kolizja ${phaseCm(overlap)}`;
+  if (Math.abs(Z - zNom) > 0.5) summary += ` • nominalnie ${phaseCm(zNom)}`;
+  if (els.summary) els.summary.textContent = summary;
+  if (els.start) els.start.title = `Rozpędzanie: ${phaseCm(S)} (${startPct}%)`;
+  if (els.ride) els.ride.title = `Jazda: ${phaseCm(ride)} (${ridePct}%)`;
+  if (els.decel) els.decel.title = `Zwalnianie efektywne: ${phaseCm(Z)} (${decelPct}%)`;
+  if (els.overlap && overlap > 0) els.overlap.title = `Kolizja stref: ${phaseCm(overlap)}`;
+  if (els.track) els.track.classList.toggle('has-error', overlap > 0 || (res.errors && res.errors.length > 0));
+}
+
+function renderMotionPreviewMessages(items) {
+  if (!motionPreviewMsgs) return;
+  motionPreviewMsgs.replaceChildren();
+  items.slice(0, 6).forEach(item => {
+    const el = document.createElement('div');
+    el.className = `msg ${item.type}`;
+    el.textContent = item.text;
+    motionPreviewMsgs.appendChild(el);
+  });
+}
+
+function renderMotionPreviewFromConfig(cfg) {
+  if (!motionPreview) return;
+  const effective = cfg?.motion?.effective;
+  const MP = window.MotionPhase;
+  if (!MP || !effective) {
+    motionPreview.hidden = true;
+    motionPreviewBaseBadge = '';
+    return;
+  }
+  motionPreview.hidden = false;
+  const D = Number(cfg?.gate?.maxDistance ?? cfg?.gate?.totalDistance ?? 0) * 100;
+  const advanced = cfg?.motion?.advanced || {};
+  const mode = cfg?.motion?.mode === 'simple' ? 'simple' : 'custom';
+  const lead = Number(effective.leadFactor) || motionLeadFactor();
+  const items = [];
+  const seen = new Set();
+  let anyApprox = false;
+
+  const dirs = [
+    { key: 'open', ramp: effective.rampOpen, brake: effective.braking?.startDistanceOpen, nominal: advanced.braking?.startDistanceOpen },
+    { key: 'close', ramp: effective.rampClose, brake: effective.braking?.startDistanceClose, nominal: advanced.braking?.startDistanceClose }
+  ];
+
+  dirs.forEach(dir => {
+    const ramp = dir.ramp || {};
+    const rampMode = ramp.mode === 'time' ? 'time' : 'distance';
+    const S_cm = rampMode === 'distance' ? Number(ramp.value || 0) * 100 : 0;
+    // effective.braking.* is already after leadFactor; pass leadFactor: 1.
+    const Z_eff_cm = Number(dir.brake || 0) * 100;
+    const nominal = Number(dir.nominal);
+    const res = MP.phaseModel({
+      D_cm: D,
+      S_cm,
+      Z_nom_cm: Z_eff_cm,
+      leadFactor: 1,
+      rampMode,
+      rampTimeMs: rampMode === 'time' ? Number(ramp.value || 0) : 0,
+      speedCmS: null,
+      forcePct: Number(effective.braking?.force || 0)
+    });
+    anyApprox = anyApprox || res.approx;
+    (res.errors || []).forEach(code => {
+      if (!seen.has(code)) {
+        seen.add(code);
+        items.push({ type: 'error', text: MOTION_PREVIEW_MESSAGES[code] || code });
+      }
+    });
+    if (rampMode === 'time' && !seen.has('rampa_czasowa_bez_predkosci')) {
+      seen.add('rampa_czasowa_bez_predkosci');
+      items.push({ type: 'warn', text: MOTION_PREVIEW_MESSAGES.rampa_czasowa_bez_predkosci });
+    }
+    renderMotionPhaseRow(dir.key, res, Number.isFinite(nominal) ? nominal * 100 : NaN);
+  });
+
+  if (Number(effective.braking?.force) < 30) {
+    items.push({ type: 'warn', text: MOTION_PREVIEW_MESSAGES.sila_ponizej_30_proc_jest_clampowana });
+  }
+  items.push({
+    type: 'info',
+    text: `Profil z API (${mode === 'simple' ? 'Prosty' : 'Techniczny'}). Hamowanie już po ${lead}×; d_stop pominięte.`
+  });
+  if (anyApprox) {
+    items.push({ type: 'info', text: 'Brak pomiaru prędkości — podgląd jest szacunkowy.' });
+  }
+  if (motionDirty()) {
+    items.push({ type: 'info', text: 'Podgląd dotyczy ostatniego zapisu; zapisz, aby firmware przeliczył profil.' });
+  }
+
+  const modeLabel = mode === 'simple' ? 'Prosty' : 'Techniczny';
+  motionPreviewBaseBadge = `${modeLabel} • profil z API${anyApprox ? ' • szacunkowo' : ''}`;
+  if (motionPreviewBadge) {
+    motionPreviewBadge.textContent = motionPreviewBaseBadge;
+    motionPreviewBadge.className = `motion-preview-badge${anyApprox ? ' warn' : ''}`;
+  }
+  motionPreviewBaseNote = `Podgląd z motion.effective (API). Hamowanie efektywne = nominalne × ${lead} (dla hover) bez d_stop; czas przejazdu nieznany bez pomiaru.`;
+  if (motionPreviewNote) motionPreviewNote.textContent = motionPreviewBaseNote;
+  renderMotionPreviewMessages(items);
+  markMotionPreviewDirty();
+}
+
+function markMotionPreviewDirty() {
+  if (suspendDirtyTracking) return;
+  if (!motionPreview || motionPreview.hidden || !motionPreviewBaseBadge) return;
+  const isDirty = motionDirty();
+  if (motionPreviewBadge) {
+    const suffix = isDirty ? ' • zmiany niezapisane' : '';
+    motionPreviewBadge.textContent = motionPreviewBaseBadge + suffix;
+  }
+  if (motionPreviewNote) {
+    motionPreviewNote.textContent = isDirty
+      ? 'Podgląd dotyczy ostatniego zapisu. Zapisz, aby zobaczyć nowy profil z API.'
+      : motionPreviewBaseNote;
+  }
+}
+
+function validateMotionLocal(cfg) {
+  const motion = cfg?.motion || {};
+  const mode = motion.mode || 'custom';
+  if (mode !== 'simple' && mode !== 'custom') {
+    setError('motion.mode', 'Wybierz tryb Prosty albo Techniczny.');
+    return false;
+  }
+  if (mode !== 'simple') return true;
+  const simple = motion.simple || {};
+  let ok = true;
+  const pOpen = Number(simple.speedPctOpen ?? 60);
+  const pClose = Number(simple.speedPctClose ?? 60);
+  if (!(pOpen >= 10 && pOpen <= 100)) {
+    setError('motion.simple.speedPctOpen', 'Zakres 10–100%.');
+    ok = false;
+  }
+  if (!(pClose >= 10 && pClose <= 100)) {
+    setError('motion.simple.speedPctClose', 'Zakres 10–100%.');
+    ok = false;
+  }
+  if (!MOTION_SIMPLE[simple.character || 'balanced']) {
+    setError('motion.simple.character', 'Wybierz charakter ruchu.');
+    ok = false;
+  }
+  return ok;
+}
+
+function handleSchemaError(err) {
+  const details = Array.isArray(err?.data?.details) ? err.data.details : [];
+  let hasMotion = false;
+  let firstField = null;
+  details.forEach(code => {
+    const path = MOTION_ERROR_PATHS[code];
+    if (path) {
+      setError(path, MOTION_ERROR_TEXT[code] || code);
+      hasMotion = true;
+      if (!firstField) {
+        const input = inputByPath.get(path);
+        firstField = input ? input.closest('.field') : null;
+      }
+    }
+  });
+  if (hasMotion) {
+    const section = document.getElementById('motion-profile');
+    if (section) {
+      section.classList.add('open');
+      (firstField || section).scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }
+  showToast(details.length ? `Validation: ${details.join(', ')}` : 'Validation error');
 }
 
 function setStatusText(el, value) {
@@ -248,7 +667,6 @@ function updateSensorStatus(data) {
 async function loadStatus() {
   if (document.hidden || statusInFlight) return;
   statusInFlight = true;
-  statusAbort = true;
   try {
     const result = await apiRequest('/api/status', { requestKey: 'settings-status', timeoutMs: 2000, cache: 'no-store' });
     const data = result.data || (result.text ? JSON.parse(result.text) : {});
@@ -256,7 +674,6 @@ async function loadStatus() {
   } catch {
     updateSensorStatus({});
   } finally {
-    statusAbort = null;
     statusInFlight = false;
   }
 }
@@ -382,16 +799,45 @@ function bindConfig(cfg) {
       val = cfg?.gate?.totalDistance;
     }
     setInputValue(path, val);
+    if (input.dataset.type === 'float') {
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        rawFloatValues.set(input, val);
+        const display = `${Math.round(val * 1000) / 1000}`;
+        if (input.value !== display) input.value = display;
+      } else {
+        rawFloatValues.delete(input);
+      }
+    }
     syncSecretFieldHint(input, cfg);
   });
   if (ledSegmentsInput) {
     const nextSegments = formatSegments(cfg?.led?.segments);
     if (!dirtyFields.has('led.segments') && ledSegmentsInput.value !== nextSegments) ledSegmentsInput.value = nextSegments;
   }
-  if (motionExpertCheckbox && motionAdvancedPanel) {
-    motionAdvancedPanel.classList.toggle('hidden', !motionExpertCheckbox.checked);
+  if (!cfg?.motion?.simple) {
+    setInputValue('motion.simple.speedPctOpen', 60);
+    setInputValue('motion.simple.speedPctClose', 60);
+    setInputValue('motion.simple.separateClose', false);
+    setInputValue('motion.simple.character', 'balanced');
   }
+  if (motionCharacterInput && !MOTION_SIMPLE[motionCharacterInput.value]) {
+    motionCharacterInput.value = 'balanced';
+  }
+  const mode = cfg?.motion?.mode === 'simple' ? 'simple' : 'custom';
+  const hasEffective = Boolean(cfg?.motion?.effective);
+  if (motionModeInput) motionModeInput.value = hasEffective ? mode : 'custom';
+  syncCharacterButtons();
+  if (motionModeSwitch) {
+    const simpleButton = motionModeSwitch.querySelector('[data-motion-mode="simple"]');
+    if (simpleButton) {
+      simpleButton.disabled = !hasEffective;
+      simpleButton.title = hasEffective ? '' : 'Wymagany firmware z motion.effective (2D)';
+    }
+  }
+  applyMotionModeUi(hasEffective ? mode : 'custom');
+  updateSimpleReadout();
   displayMotionDerived(cfg);
+  renderMotionPreviewFromConfig(cfg);
   const tokenInput = document.getElementById('apiToken');
   if (tokenInput && tokenInput.value) {
     localStorage.setItem(tokenKey, tokenInput.value);
@@ -420,6 +866,12 @@ function collectConfig() {
       if (dirtyFields.has(path)) {
         setByPath(cfg, path, '');
       }
+      return;
+    }
+    if (input.dataset.type === 'float' && rawFloatValues.has(input) && !dirtyFields.has(path)) {
+      // Display is rounded for readability; keep the exact configured value
+      // unless the user actually edited this field.
+      setByPath(cfg, path, rawFloatValues.get(input));
       return;
     }
     const val = readValue(input);
@@ -459,6 +911,7 @@ function clearErrors() {
 function validateLocal(cfg) {
   clearErrors();
   let ok = true;
+  if (!validateMotionLocal(cfg)) ok = false;
   if (!cfg.wifi || !cfg.wifi.ssid) {
     setError('wifi.ssid', 'SSID nie moze byc puste');
     ok = false;
@@ -471,7 +924,7 @@ function validateLocal(cfg) {
   }
   const maxDistance = cfg.gate?.maxDistance ?? cfg.gate?.totalDistance ?? 0;
   if (maxDistance <= 0 || maxDistance > 100) {
-    setError('gate.maxDistance', 'Max dystans 0-100 m');
+    setError('gate.maxDistance', 'Max dystans musi być większy od 0 i nie większy niż 100 m');
     ok = false;
   }
   const position = cfg.gate?.position;
@@ -602,7 +1055,7 @@ async function loadConfig() {
 
   configLoadPromise = (async () => {
   try {
-    const result = await apiRequest('/api/config', { requestKey: 'settings-config', timeoutMs: 4000 });
+    const result = await apiRequest('/api/config', { requestKey: 'settings-config', timeoutMs: 4000, cache: 'no-store' });
     const cfg = result.data || (result.text ? JSON.parse(result.text) : {});
     configCache = cfg;
     originalConfig = clone(cfg);
@@ -647,8 +1100,7 @@ async function performSaveConfig() {
       return;
     }
     if (err && err.data && err.data.status === 'invalid') {
-      const details = Array.isArray(err.data.details) ? err.data.details.join(', ') : '';
-      showToast(details ? `Validation error: ${details}` : 'Validation error');
+      handleSchemaError(err);
       return;
     }
     const backend = err && err.data && err.data.error ? err.data.error : '';
@@ -665,10 +1117,11 @@ async function performSaveConfig() {
       return;
     }
     showToast('Zapisano');
-    configCache = clone(cfg);
-    originalConfig = clone(cfg);
     dirtyFields.clear();
     setDirty(false);
+    // Force a fresh GET: POST /api/config does not return motion.effective and
+    // the phase preview must come from the backend, not from the payload.
+    configCache = null;
     core.applyConfigBaseUrl(cfg, { navigate: true });
     if (core.isRedirectingToPreferredBase()) return;
     await loadConfig();
@@ -682,8 +1135,7 @@ async function performSaveConfig() {
       return;
     }
     if (err && err.data && err.data.status === 'invalid') {
-      const details = Array.isArray(err.data.details) ? err.data.details.join(', ') : '';
-      showToast(details ? `Validation error: ${details}` : 'Validation error');
+      handleSchemaError(err);
       return;
     }
     const backend = err && err.data && err.data.error ? err.data.error : '';
@@ -776,18 +1228,55 @@ function revealSectionFromHash() {
 function setupListeners() {
   inputs.forEach(input => {
     const path = input.dataset.path;
-    input.addEventListener('input', () => markDirty(path));
-    input.addEventListener('change', () => markDirty(path));
+    input.addEventListener('input', () => { markDirty(path); setError(path, ''); });
+    input.addEventListener('change', () => { markDirty(path); setError(path, ''); });
   });
   if (ledSegmentsInput) {
     ledSegmentsInput.addEventListener('input', () => markDirty('led.segments'));
     ledSegmentsInput.addEventListener('change', () => markDirty('led.segments'));
   }
 
-  if (motionExpertCheckbox) {
-    motionExpertCheckbox.addEventListener('change', () => {
-      toggleMotionAdvanced();
-      markDirty('motion.expert');
+  if (motionModeSwitch) {
+    motionModeSwitch.querySelectorAll('[data-motion-mode]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (btn.disabled) return;
+        applyMotionModeUi(btn.dataset.motionMode, { focus: true });
+        setError('motion.mode', '');
+        markDirty('motion.mode');
+        markMotionPreviewDirty();
+      });
+    });
+  }
+
+  if (motionCharacterCards) {
+    motionCharacterCards.querySelectorAll('[data-character]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (motionCharacterInput) motionCharacterInput.value = btn.dataset.character;
+        syncCharacterButtons();
+        setError('motion.simple.character', '');
+        markDirty('motion.simple.character');
+        updateSimpleReadout();
+        markMotionPreviewDirty();
+      });
+    });
+  }
+
+  if (simpleSeparateClose) {
+    simpleSeparateClose.addEventListener('change', () => {
+      updateSimpleReadout();
+      markMotionPreviewDirty();
+    });
+  }
+
+  const motionSection = document.getElementById('motion-profile');
+  if (motionSection) {
+    motionSection.addEventListener('input', () => {
+      updateSimpleReadout();
+      markMotionPreviewDirty();
+    });
+    motionSection.addEventListener('change', () => {
+      updateSimpleReadout();
+      markMotionPreviewDirty();
     });
   }
 

@@ -1,7 +1,9 @@
 #include "config_manager.h"
+#include "motion_limits.h"
 #include <esp_system.h>
 #include <errno.h>
 #include <algorithm>
+#include <math.h>
 
 namespace {
 void setError(String* out, const char* value) {
@@ -224,6 +226,122 @@ MotorConfig::BrakingConfig deriveBraking(const String& label, float maxDistance)
 bool isTimeMode(const String& mode) {
   String value = normalizeLabel(mode);
   return value == "time";
+}
+
+bool isHoverDriveType(const String& type) {
+  return normalizeLabel(type) == "hover_uart";
+}
+
+float motionLeadFactor(const String& type) {
+  return isHoverDriveType(type) ? MotionLimits::kHoverLeadFactor : 1.0f;
+}
+
+float motionMinZone(float maxDistance) {
+  return std::min(MotionLimits::kMinZoneM, maxDistance * MotionLimits::kZoneMaxPct);
+}
+
+String normalizeSimpleCharacter(const String& raw) {
+  String c = normalizeLabel(raw);
+  if (c == "soft" || c == "balanced" || c == "dynamic") return c;
+  return "balanced";
+}
+
+int clampSimplePct(int pct) {
+  if (pct < MotionLimits::kSimpleSpeedPctMin) return MotionLimits::kSimpleSpeedPctMin;
+  if (pct > MotionLimits::kSimpleSpeedPctMax) return MotionLimits::kSimpleSpeedPctMax;
+  return pct;
+}
+
+MotionAdvancedConfig buildSimpleProfile(const MotionSimpleConfig& simple,
+                                        float maxDistanceM,
+                                        int driveMax,
+                                        float leadFactor) {
+  MotionAdvancedConfig out;
+  const float D = maxDistanceM > 0.0f ? maxDistanceM : 12.0f;
+  const int drive = driveMax > 0 ? driveMax : 220;
+  const int pctOpen = clampSimplePct(simple.speedPctOpen);
+  const int pctClose = clampSimplePct(simple.separateClose ? simple.speedPctClose : pctOpen);
+
+  auto speedForPct = [drive](int pct) {
+    int value = (drive * pct + 50) / 100;
+    if (value < MotionLimits::kMaxSpeedMin) value = MotionLimits::kMaxSpeedMin;
+    if (drive >= MotionLimits::kMaxSpeedMin && value > drive) value = drive;
+    return value;
+  };
+  out.maxSpeedOpen = speedForPct(pctOpen);
+  out.maxSpeedClose = speedForPct(pctClose);
+
+  const String character = normalizeSimpleCharacter(simple.character);
+  float rampPct = MotionLimits::kSimpleRampPctBalanced;
+  float brakePct = MotionLimits::kSimpleBrakePctBalanced;
+  float minPct = MotionLimits::kSimpleMinSpeedPctBalanced;
+  int force = MotionLimits::kSimpleForceBalanced;
+  if (character == "soft") {
+    rampPct = MotionLimits::kSimpleRampPctSoft;
+    brakePct = MotionLimits::kSimpleBrakePctSoft;
+    minPct = MotionLimits::kSimpleMinSpeedPctSoft;
+    force = MotionLimits::kSimpleForceSoft;
+  } else if (character == "dynamic") {
+    rampPct = MotionLimits::kSimpleRampPctDynamic;
+    brakePct = MotionLimits::kSimpleBrakePctDynamic;
+    minPct = MotionLimits::kSimpleMinSpeedPctDynamic;
+    force = MotionLimits::kSimpleForceDynamic;
+  }
+
+  const float minZone = std::min(MotionLimits::kMinZoneM, D * MotionLimits::kZoneMaxPct);
+  out.rampOpen.mode = "distance";
+  out.rampOpen.value = std::max(minZone, D * rampPct);
+  out.rampClose.mode = "distance";
+  out.rampClose.value = std::max(minZone, D * rampPct);
+
+  const float brakeEffective = std::max(minZone, D * brakePct);
+  const float lead = leadFactor > 0.0f ? leadFactor : 1.0f;
+  const float nominal = brakeEffective / lead;
+  out.braking.startDistanceOpen = nominal;
+  out.braking.startDistanceClose = nominal;
+  out.braking.force = force;
+  out.braking.mode = "active";
+
+  const int limitSpeed = std::min(out.maxSpeedOpen, out.maxSpeedClose);
+  int minSpeed = (int)(limitSpeed * minPct + 0.5f);
+  if (minSpeed < 10) minSpeed = 10;
+  if (minSpeed >= limitSpeed) minSpeed = std::max(10, limitSpeed - 10);
+  out.minSpeed = minSpeed;
+  return out;
+}
+
+MotionAdvancedConfig deriveLegacyUiProfile(const MotionUiConfig& ui,
+                                           float maxDistanceM,
+                                           int fallbackOpen,
+                                           int fallbackClose) {
+  MotionAdvancedConfig out;
+  out.maxSpeedOpen = mapSpeedLabel(ui.speedOpen, fallbackOpen > 0 ? fallbackOpen : 220);
+  out.maxSpeedClose = mapSpeedLabel(ui.speedClose, fallbackClose > 0 ? fallbackClose : 220);
+  out.minSpeed = mapMinSpeed(ui.brakingFeel);
+  out.rampOpen = deriveRamp(ui.accelSmoothness, maxDistanceM);
+  out.rampClose = deriveRamp(ui.decelSmoothness, maxDistanceM);
+  out.braking = deriveBraking(ui.slowdownDistance, maxDistanceM);
+
+  const int limitSpeed = std::min(out.maxSpeedOpen, out.maxSpeedClose);
+  if (out.minSpeed >= limitSpeed) out.minSpeed = std::max(10, limitSpeed - 10);
+  if (out.minSpeed <= 0) out.minSpeed = 10;
+  if (ui.brakingFeel.length() == 0) {
+    out.braking.force = 50;
+    out.braking.mode = "active";
+  }
+  return out;
+}
+
+bool motionAdvancedEqual(const MotionAdvancedConfig& a, const MotionAdvancedConfig& b) {
+  if (a.maxSpeedOpen != b.maxSpeedOpen || a.maxSpeedClose != b.maxSpeedClose || a.minSpeed != b.minSpeed) {
+    return false;
+  }
+  if (a.rampOpen.mode != b.rampOpen.mode || fabsf(a.rampOpen.value - b.rampOpen.value) > 1e-6f) return false;
+  if (a.rampClose.mode != b.rampClose.mode || fabsf(a.rampClose.value - b.rampClose.value) > 1e-6f) return false;
+  if (fabsf(a.braking.startDistanceOpen - b.braking.startDistanceOpen) > 1e-6f) return false;
+  if (fabsf(a.braking.startDistanceClose - b.braking.startDistanceClose) > 1e-6f) return false;
+  if (a.braking.force != b.braking.force || a.braking.mode != b.braking.mode) return false;
+  return true;
 }
 } // namespace
 
@@ -507,6 +625,12 @@ void ConfigManager::buildJson(JsonDocument& doc, bool redactSecrets) const {
   JsonObject motion = doc.createNestedObject("motion");
   motion["profile"] = motionConfig.profile;
   motion["expert"] = motionConfig.expert;
+  motion["mode"] = motionConfig.mode;
+  JsonObject simple = motion.createNestedObject("simple");
+  simple["speedPctOpen"] = motionConfig.simple.speedPctOpen;
+  simple["speedPctClose"] = motionConfig.simple.speedPctClose;
+  simple["separateClose"] = motionConfig.simple.separateClose;
+  simple["character"] = motionConfig.simple.character;
   JsonObject ui = motion.createNestedObject("ui");
   ui["speedOpen"] = motionConfig.ui.speedOpen;
   ui["speedClose"] = motionConfig.ui.speedClose;
@@ -623,6 +747,17 @@ void ConfigManager::load() {
 
   Serial.printf("[CFG_LOAD] gate.maxDistance=%.3f gate.totalDistance=%.3f gate.position=%.3f\n",
                 gateConfig.maxDistance, gateConfig.totalDistance, gateConfig.position);
+
+  // Migration/normalisation is done in-memory by fromJsonVariant().  Do not
+  // call save() here: load() holds _saveMutex, so saveInternal() would only
+  // time out.  Queue the deferred save instead; the main loop signals
+  // ConfigSaveTask when hasPendingSave() is true.
+  if (motionConfigNeedsPersist) {
+    motionConfigNeedsPersist = false;
+    pendingSave = true;
+    pendingSaveAtMs = millis();
+    Serial.println("[CFG_LOAD] motion migration queued for deferred save");
+  }
 
   // If API security is enabled but no token is set, generate a token and persist it.
   if (securityConfig.enabled && securityConfig.apiToken.length() == 0) {
@@ -805,15 +940,45 @@ String ConfigManager::toJson() {
   return toApiJson(false);
 }
 
-String ConfigManager::toApiJson(bool redactSecrets) {
+String ConfigManager::toApiJson(bool redactSecrets, bool includeEffective) {
   ConfigLock lock;
   DynamicJsonDocument doc(CONFIG_JSON_CAPACITY);
   buildJson(doc, redactSecrets);
   attachDocumentChecksum(doc);
+  if (includeEffective) {
+    JsonObject motion = doc["motion"];
+    if (!motion.isNull()) {
+      // Added after the checksum: effective is API-only and is never persisted.
+      JsonObject effective = motion.createNestedObject("effective");
+      buildMotionEffectiveJson(effective);
+    }
+  }
 
   String out;
   serializeJson(doc, out);
   return out;
+}
+
+void ConfigManager::buildMotionEffectiveJson(JsonObject out) const {
+  const MotionAdvancedConfig eff = motionProfile();
+  const float lead = motionLeadFactor(motorConfig.driverType);
+  out["leadFactor"] = lead;
+  out["maxSpeedOpen"] = eff.maxSpeedOpen;
+  out["maxSpeedClose"] = eff.maxSpeedClose;
+  out["minSpeed"] = eff.minSpeed;
+  JsonObject rampOpen = out.createNestedObject("rampOpen");
+  rampOpen["mode"] = eff.rampOpen.mode;
+  rampOpen["value"] = eff.rampOpen.value;
+  JsonObject rampClose = out.createNestedObject("rampClose");
+  rampClose["mode"] = eff.rampClose.mode;
+  rampClose["value"] = eff.rampClose.value;
+  JsonObject braking = out.createNestedObject("braking");
+  // Effective start = nominal target * lead factor.  d_stop is deliberately
+  // not included: without a measured speed it would be only a guess.
+  braking["startDistanceOpen"] = eff.braking.startDistanceOpen * lead;
+  braking["startDistanceClose"] = eff.braking.startDistanceClose * lead;
+  braking["force"] = eff.braking.force;
+  braking["mode"] = eff.braking.mode;
 }
 
 bool ConfigManager::fromJson(const String& json) {
@@ -824,6 +989,7 @@ bool ConfigManager::fromJson(const String& json) {
 }
 
 bool ConfigManager::fromJsonVariant(JsonVariantConst root) {
+  bool motionModeProvided = true;
   if (!root.is<JsonObjectConst>()) return false;
   JsonObjectConst obj = root.as<JsonObjectConst>();
 
@@ -980,8 +1146,18 @@ if (obj.containsKey("motor")) {
   if (obj.containsKey("motion")) {
     JsonObjectConst motion = obj["motion"];
     if (!motion.isNull()) {
+      motionModeProvided = motion.containsKey("mode");
       motionConfig.profile = String((const char*)(motion["profile"] | motionConfig.profile.c_str()));
       motionConfig.expert = motion["expert"] | motionConfig.expert;
+      motionConfig.mode = String((const char*)(motion["mode"] | motionConfig.mode.c_str()));
+
+      JsonObjectConst simple = motion["simple"];
+      if (!simple.isNull()) {
+        motionConfig.simple.speedPctOpen = simple["speedPctOpen"] | motionConfig.simple.speedPctOpen;
+        motionConfig.simple.speedPctClose = simple["speedPctClose"] | motionConfig.simple.speedPctClose;
+        motionConfig.simple.separateClose = simple["separateClose"] | motionConfig.simple.separateClose;
+        motionConfig.simple.character = String((const char*)(simple["character"] | motionConfig.simple.character.c_str()));
+      }
 
       JsonObjectConst ui = motion["ui"];
       if (!ui.isNull()) {
@@ -1178,6 +1354,7 @@ if (obj.containsKey("motor")) {
     }
   }
 
+  normalizeMotionConfig(motionModeProvided);
   return true;
 }
 
@@ -1375,7 +1552,7 @@ bool ConfigManager::validate(JsonVariantConst root, String& error) {
     if (!led.isNull()) {
       int count = led["count"] | ledConfig.count;
       int brightness = led["brightness"] | ledConfig.brightness;
-      if (count < 1 || count > 1024) {
+      if (count < 0 || count > 300) {
         error = "led.count_out_of_range";
         return false;
       }
@@ -1396,74 +1573,315 @@ bool ConfigManager::validate(JsonVariantConst root, String& error) {
   if (obj.containsKey("motion")) {
     JsonObjectConst motion = obj["motion"];
     if (!motion.isNull()) {
-      JsonObjectConst adv = motion["advanced"];
-      if (!adv.isNull()) {
-        int maxSpeedOpen = adv["maxSpeedOpen"] | motionConfig.advanced.maxSpeedOpen;
-        int maxSpeedClose = adv["maxSpeedClose"] | motionConfig.advanced.maxSpeedClose;
-        int minSpeed = adv["minSpeed"] | motionConfig.advanced.minSpeed;
-        if (maxSpeedOpen <= 0 || maxSpeedOpen > 2000) {
-          error = "motion.maxSpeedOpen_out_of_range";
+      if (motion.containsKey("mode")) {
+        String mode = normalizeLabel(String((const char*)(motion["mode"] | "")));
+        if (mode != "simple" && mode != "custom") {
+          error = "motion.mode_invalid";
           return false;
         }
-        if (maxSpeedClose <= 0 || maxSpeedClose > 2000) {
-          error = "motion.maxSpeedClose_out_of_range";
-          return false;
-        }
-        int limitSpeed = std::min(maxSpeedOpen, maxSpeedClose);
-        if (limitSpeed <= 0) limitSpeed = max(maxSpeedOpen, maxSpeedClose);
-        if (minSpeed <= 0 || minSpeed >= limitSpeed) {
-          error = "motion.minSpeed_out_of_range";
-          return false;
-        }
-        JsonObjectConst rampOpen = adv["rampOpen"];
-        if (!rampOpen.isNull()) {
-          const char* mode = rampOpen["mode"] | "";
-          if (mode[0] != '\0' && strcmp(mode, "time") != 0 && strcmp(mode, "distance") != 0) {
-            error = "motion.rampOpen.mode_invalid";
-            return false;
-          }
-          float value = rampOpen["value"] | motionConfig.advanced.rampOpen.value;
-          if (value <= 0.0f) {
-            error = "motion.rampOpen.value_invalid";
+      }
+      JsonObjectConst simpleCfg = motion["simple"];
+      if (!simpleCfg.isNull()) {
+        if (simpleCfg.containsKey("speedPctOpen")) {
+          int pct = simpleCfg["speedPctOpen"] | 0;
+          if (pct < MotionLimits::kSimpleSpeedPctMin || pct > MotionLimits::kSimpleSpeedPctMax) {
+            error = "motion.simple.speedPctOpen_out_of_range";
             return false;
           }
         }
-        JsonObjectConst rampClose = adv["rampClose"];
-        if (!rampClose.isNull()) {
-          const char* mode = rampClose["mode"] | "";
-          if (mode[0] != '\0' && strcmp(mode, "time") != 0 && strcmp(mode, "distance") != 0) {
-            error = "motion.rampClose.mode_invalid";
-            return false;
-          }
-          float value = rampClose["value"] | motionConfig.advanced.rampClose.value;
-          if (value <= 0.0f) {
-            error = "motion.rampClose.value_invalid";
+        if (simpleCfg.containsKey("speedPctClose")) {
+          int pct = simpleCfg["speedPctClose"] | 0;
+          if (pct < MotionLimits::kSimpleSpeedPctMin || pct > MotionLimits::kSimpleSpeedPctMax) {
+            error = "motion.simple.speedPctClose_out_of_range";
             return false;
           }
         }
-        JsonObjectConst braking = adv["braking"];
-        if (!braking.isNull()) {
-          float startOpen = braking["startDistanceOpen"] | motionConfig.advanced.braking.startDistanceOpen;
-          float startClose = braking["startDistanceClose"] | motionConfig.advanced.braking.startDistanceClose;
-          int force = braking["force"] | motionConfig.advanced.braking.force;
-          const char* mode = braking["mode"] | "";
-          if (startOpen < 0.0f || startClose < 0.0f) {
-            error = "motion.braking.start_distance_invalid";
-            return false;
-          }
-          if (force < 0 || force > 100) {
-            error = "motion.braking.force_invalid";
-            return false;
-          }
-          if (mode[0] != '\0' &&
-              strcmp(mode, "coast") != 0 &&
-              strcmp(mode, "active") != 0 &&
-              strcmp(mode, "hold") != 0) {
-            error = "motion.braking.mode_invalid";
+        if (simpleCfg.containsKey("character")) {
+          String character = normalizeLabel(String((const char*)(simpleCfg["character"] | "")));
+          if (character != "soft" && character != "balanced" && character != "dynamic") {
+            error = "motion.simple.character_invalid";
             return false;
           }
         }
       }
+
+      // Resolve drive limits and gate distance first: they are needed for
+      // max-speed, zone and lead-factor checks.  Missing fields fall back to
+      // the current configuration, exactly like fromJsonVariant().
+      String driverType = motorConfig.driverType;
+      int pwmMax = motorConfig.pwmMax;
+      JsonObjectConst motor = obj["motor"];
+      if (!motor.isNull()) {
+        driverType = String((const char*)(motor["driverType"] | driverType.c_str()));
+        pwmMax = motor["pwmMax"] | pwmMax;
+      }
+      int hoverMax = hoverUartConfig.maxSpeed;
+      JsonObjectConst hover = obj["hoverUart"];
+      if (!hover.isNull()) hoverMax = hover["maxSpeed"] | hoverMax;
+
+      float maxDistance = gateConfig.maxDistance > 0.0f ? gateConfig.maxDistance : gateConfig.totalDistance;
+      JsonObjectConst gate = obj["gate"];
+      if (!gate.isNull()) {
+        if (gate.containsKey("maxDistance")) {
+          maxDistance = gate["maxDistance"] | maxDistance;
+        } else if (gate.containsKey("totalDistance")) {
+          maxDistance = gate["totalDistance"] | maxDistance;
+        }
+      }
+      if (!(maxDistance > 0.0f)) {
+        error = "gate.maxDistance_out_of_range";
+        return false;
+      }
+
+      const int driveMax = isHoverDriveType(driverType) ? hoverMax : pwmMax;
+      const float lead = motionLeadFactor(driverType);
+      const bool modeProvided = motion.containsKey("mode");
+      String mode;
+      if (modeProvided) {
+        mode = normalizeLabel(String((const char*)(motion["mode"] | "")));
+      }
+
+      MotionAdvancedConfig eff;
+      if (mode == "simple") {
+        // simple is authoritative: advanced is only a cached effective profile.
+        MotionSimpleConfig simple = motionConfig.simple;
+        if (!simpleCfg.isNull()) {
+          simple.speedPctOpen = simpleCfg["speedPctOpen"] | simple.speedPctOpen;
+          simple.speedPctClose = simpleCfg["speedPctClose"] | simple.speedPctClose;
+          simple.separateClose = simpleCfg["separateClose"] | simple.separateClose;
+          simple.character = String((const char*)(simpleCfg["character"] | simple.character.c_str()));
+        }
+        eff = buildSimpleProfile(simple, maxDistance, driveMax, lead);
+      } else if (mode == "custom") {
+        // custom is authoritative: expert is ignored, advanced wins.
+        eff = motionConfig.advanced;
+        JsonObjectConst adv = motion["advanced"];
+        if (!adv.isNull()) {
+          eff.maxSpeedOpen = adv["maxSpeedOpen"] | eff.maxSpeedOpen;
+          eff.maxSpeedClose = adv["maxSpeedClose"] | eff.maxSpeedClose;
+          eff.minSpeed = adv["minSpeed"] | eff.minSpeed;
+          JsonObjectConst rampOpen = adv["rampOpen"];
+          if (!rampOpen.isNull()) {
+            eff.rampOpen.mode = String((const char*)(rampOpen["mode"] | eff.rampOpen.mode.c_str()));
+            eff.rampOpen.value = rampOpen["value"] | eff.rampOpen.value;
+          }
+          JsonObjectConst rampClose = adv["rampClose"];
+          if (!rampClose.isNull()) {
+            eff.rampClose.mode = String((const char*)(rampClose["mode"] | eff.rampClose.mode.c_str()));
+            eff.rampClose.value = rampClose["value"] | eff.rampClose.value;
+          }
+          JsonObjectConst braking = adv["braking"];
+          if (!braking.isNull()) {
+            eff.braking.startDistanceOpen = braking["startDistanceOpen"] | eff.braking.startDistanceOpen;
+            eff.braking.startDistanceClose = braking["startDistanceClose"] | eff.braking.startDistanceClose;
+            eff.braking.force = braking["force"] | eff.braking.force;
+            eff.braking.mode = String((const char*)(braking["mode"] | eff.braking.mode.c_str()));
+          }
+        }
+      } else {
+        // No mode in the payload: legacy client.  Keep the pre-2D behaviour;
+        // full configs always include mode after 2C/2D.
+        const bool expert = motion["expert"] | motionConfig.expert;
+        if (expert) {
+          eff = motionConfig.advanced;
+          JsonObjectConst adv = motion["advanced"];
+          if (!adv.isNull()) {
+            eff.maxSpeedOpen = adv["maxSpeedOpen"] | eff.maxSpeedOpen;
+            eff.maxSpeedClose = adv["maxSpeedClose"] | eff.maxSpeedClose;
+            eff.minSpeed = adv["minSpeed"] | eff.minSpeed;
+            JsonObjectConst rampOpen = adv["rampOpen"];
+            if (!rampOpen.isNull()) {
+              eff.rampOpen.mode = String((const char*)(rampOpen["mode"] | eff.rampOpen.mode.c_str()));
+              eff.rampOpen.value = rampOpen["value"] | eff.rampOpen.value;
+            }
+            JsonObjectConst rampClose = adv["rampClose"];
+            if (!rampClose.isNull()) {
+              eff.rampClose.mode = String((const char*)(rampClose["mode"] | eff.rampClose.mode.c_str()));
+              eff.rampClose.value = rampClose["value"] | eff.rampClose.value;
+            }
+            JsonObjectConst braking = adv["braking"];
+            if (!braking.isNull()) {
+              eff.braking.startDistanceOpen = braking["startDistanceOpen"] | eff.braking.startDistanceOpen;
+              eff.braking.startDistanceClose = braking["startDistanceClose"] | eff.braking.startDistanceClose;
+              eff.braking.force = braking["force"] | eff.braking.force;
+              eff.braking.mode = String((const char*)(braking["mode"] | eff.braking.mode.c_str()));
+            }
+          }
+        } else {
+          String speedOpen = motionConfig.ui.speedOpen;
+          String speedClose = motionConfig.ui.speedClose;
+          String accelSmoothness = motionConfig.ui.accelSmoothness;
+          String decelSmoothness = motionConfig.ui.decelSmoothness;
+          String slowdownDistance = motionConfig.ui.slowdownDistance;
+          String brakingFeel = motionConfig.ui.brakingFeel;
+          JsonObjectConst ui = motion["ui"];
+          if (!ui.isNull()) {
+            speedOpen = String((const char*)(ui["speedOpen"] | speedOpen.c_str()));
+            speedClose = String((const char*)(ui["speedClose"] | speedClose.c_str()));
+            accelSmoothness = String((const char*)(ui["accelSmoothness"] | accelSmoothness.c_str()));
+            decelSmoothness = String((const char*)(ui["decelSmoothness"] | decelSmoothness.c_str()));
+            slowdownDistance = String((const char*)(ui["slowdownDistance"] | slowdownDistance.c_str()));
+            brakingFeel = String((const char*)(ui["brakingFeel"] | brakingFeel.c_str()));
+          }
+          int fallbackOpen = motionConfig.advanced.maxSpeedOpen;
+          int fallbackClose = motionConfig.advanced.maxSpeedClose;
+          JsonObjectConst adv = motion["advanced"];
+          if (!adv.isNull()) {
+            fallbackOpen = adv["maxSpeedOpen"] | fallbackOpen;
+            fallbackClose = adv["maxSpeedClose"] | fallbackClose;
+          }
+          eff.maxSpeedOpen = mapSpeedLabel(speedOpen, fallbackOpen);
+          eff.maxSpeedClose = mapSpeedLabel(speedClose, fallbackClose);
+          eff.minSpeed = mapMinSpeed(brakingFeel);
+          eff.rampOpen = deriveRamp(accelSmoothness, maxDistance);
+          eff.rampClose = deriveRamp(decelSmoothness, maxDistance);
+          eff.braking = deriveBraking(slowdownDistance, maxDistance);
+        }
+      }
+
+      // Max speed: absolute range and the real drive limit.  The hover driver
+      // clamps to hoverUart.maxSpeed and PWM to pwmMax at runtime; reject the
+      // config instead of silently promising an unreachable value.
+      if (eff.maxSpeedOpen < MotionLimits::kMaxSpeedMin || eff.maxSpeedOpen > MotionLimits::kMaxSpeedAbsMax) {
+        error = "motion.maxSpeedOpen_out_of_range";
+        return false;
+      }
+      if (eff.maxSpeedClose < MotionLimits::kMaxSpeedMin || eff.maxSpeedClose > MotionLimits::kMaxSpeedAbsMax) {
+        error = "motion.maxSpeedClose_out_of_range";
+        return false;
+      }
+      if (driveMax > 0 && (eff.maxSpeedOpen > driveMax || eff.maxSpeedClose > driveMax)) {
+        error = "motion.maxSpeed_exceeds_drive_limit";
+        return false;
+      }
+
+      // Min speed: reject only the relation that would be silently clamped by
+      // motionProfile() (>= max).  Values below 20 or above 50% of max are
+      // reported by the UI as warnings, not rejected.
+      const int limitSpeed = std::min(eff.maxSpeedOpen, eff.maxSpeedClose);
+      if (eff.minSpeed <= 0 || eff.minSpeed >= limitSpeed) {
+        error = "motion.minSpeed_out_of_range";
+        return false;
+      }
+
+      const float minZone = motionMinZone(maxDistance);
+      const float maxZone = maxDistance * MotionLimits::kZoneMaxPct;
+
+      // Ramp: distance mode is checked against the gate; time mode cannot be
+      // converted without a measured speed, so only its range is validated.
+      if (eff.rampOpen.mode != "time" && eff.rampOpen.mode != "distance") {
+        error = "motion.rampOpen.mode_invalid";
+        return false;
+      }
+      if (eff.rampOpen.mode == "time") {
+        if (eff.rampOpen.value < MotionLimits::kRampTimeMinMs || eff.rampOpen.value > MotionLimits::kRampTimeMaxMs) {
+          error = "motion.ramp_time_out_of_range";
+          return false;
+        }
+      } else {
+        if (eff.rampOpen.value <= 0.0f) {
+          error = "motion.rampOpen.value_invalid";
+          return false;
+        }
+        if (eff.rampOpen.value < minZone) {
+          error = "motion.ramp_too_short";
+          return false;
+        }
+      }
+      if (eff.rampClose.mode != "time" && eff.rampClose.mode != "distance") {
+        error = "motion.rampClose.mode_invalid";
+        return false;
+      }
+      if (eff.rampClose.mode == "time") {
+        if (eff.rampClose.value < MotionLimits::kRampTimeMinMs || eff.rampClose.value > MotionLimits::kRampTimeMaxMs) {
+          error = "motion.ramp_time_out_of_range";
+          return false;
+        }
+      } else {
+        if (eff.rampClose.value <= 0.0f) {
+          error = "motion.rampClose.value_invalid";
+          return false;
+        }
+        if (eff.rampClose.value < minZone) {
+          error = "motion.ramp_too_short";
+          return false;
+        }
+      }
+
+      if (eff.braking.startDistanceOpen < 0.0f || eff.braking.startDistanceClose < 0.0f) {
+        error = "motion.braking.start_distance_invalid";
+        return false;
+      }
+      if (eff.braking.force < 0 || eff.braking.force > MotionLimits::kForceMaxPct) {
+        error = "motion.braking.force_invalid";
+        return false;
+      }
+      // force < 30% is intentionally a warning only: old configs (and the
+      // current test board, force=10) must remain saveable.  Runtime d_stop
+      // already clamps its own force scale to 0.3.
+      if (eff.braking.mode != "coast" && eff.braking.mode != "active" && eff.braking.mode != "hold") {
+        error = "motion.braking.mode_invalid";
+        return false;
+      }
+
+      const float zOpen = eff.braking.startDistanceOpen > 0.0f ? eff.braking.startDistanceOpen * lead : 0.0f;
+      const float zClose = eff.braking.startDistanceClose > 0.0f ? eff.braking.startDistanceClose * lead : 0.0f;
+      if (zOpen > 0.0f) {
+        if (zOpen < minZone) {
+          error = "motion.braking.zone_too_short";
+          return false;
+        }
+      }
+      if (zClose > 0.0f) {
+        if (zClose < minZone) {
+          error = "motion.braking.zone_too_short";
+          return false;
+        }
+      }
+
+      // Effective zones.  d_stop is deliberately not guessed here: without a
+      // measured/max speed it would only produce a false sense of precision.
+      if (eff.rampOpen.mode == "distance" && zOpen > 0.0f) {
+        const float sum = eff.rampOpen.value + zOpen;
+        if (sum > maxDistance) {
+          error = "motion.zones_overlap";
+          return false;
+        }
+        if (sum > maxDistance * MotionLimits::kSumErrPct) {
+          error = "motion.zones_sum_too_large";
+          return false;
+        }
+      }
+      if (eff.rampClose.mode == "distance" && zClose > 0.0f) {
+        const float sum = eff.rampClose.value + zClose;
+        if (sum > maxDistance) {
+          error = "motion.zones_overlap";
+          return false;
+        }
+        if (sum > maxDistance * MotionLimits::kSumErrPct) {
+          error = "motion.zones_sum_too_large";
+          return false;
+        }
+      }
+      // Individual upper bounds are checked after the sum: two 40% zones are
+      // first reported as a >75% sum, which is the stronger safety error.
+      if (eff.rampOpen.mode == "distance" && eff.rampOpen.value > maxZone) {
+        error = "motion.ramp_too_long";
+        return false;
+      }
+      if (eff.rampClose.mode == "distance" && eff.rampClose.value > maxZone) {
+        error = "motion.ramp_too_long";
+        return false;
+      }
+      if (zOpen > maxZone) {
+        error = "motion.braking.zone_too_long";
+        return false;
+      }
+      if (zClose > maxZone) {
+        error = "motion.braking.zone_too_long";
+        return false;
+      }
+      // >55% D is accepted; the UI shows it as a warning.
     }
   }
 
@@ -1557,14 +1975,9 @@ bool ConfigManager::validate(JsonVariantConst root, String& error) {
 
   if (obj.containsKey("led")) {
     JsonObjectConst led = obj["led"];
-    int count = led["count"] | ledConfig.count;
     int brightness = led["brightness"] | ledConfig.brightness;
     if (brightness < 0 || brightness > 100) {
       error = "led.brightness_out_of_range";
-      return false;
-    }
-    if (count < 0 || count > 300) {
-      error = "led.count_out_of_range";
       return false;
     }
     int animSpeed = led["animSpeed"] | ledConfig.animSpeed;
@@ -1599,68 +2012,157 @@ bool ConfigManager::validate(JsonVariantConst root, String& error) {
 }
 
 MotionAdvancedConfig ConfigManager::motionProfile() const {
-  MotionAdvancedConfig result = motionConfig.advanced;
   float maxDistance = gateConfig.maxDistance > 0.0f ? gateConfig.maxDistance : gateConfig.totalDistance;
   float safeDistance = ensurePositive(maxDistance, 12.0f);
+  const int driveMax = isHoverDriveType(motorConfig.driverType) ? hoverUartConfig.maxSpeed : motorConfig.pwmMax;
+  const float lead = motionLeadFactor(motorConfig.driverType);
 
-  if (!motionConfig.expert) {
-    int fallbackOpen = result.maxSpeedOpen > 0 ? result.maxSpeedOpen : 220;
-    int fallbackClose = result.maxSpeedClose > 0 ? result.maxSpeedClose : 220;
-    result.maxSpeedOpen = mapSpeedLabel(motionConfig.ui.speedOpen, fallbackOpen);
-    result.maxSpeedClose = mapSpeedLabel(motionConfig.ui.speedClose, fallbackClose);
-    result.minSpeed = mapMinSpeed(motionConfig.ui.brakingFeel);
-    result.rampOpen = deriveRamp(motionConfig.ui.accelSmoothness, safeDistance);
-    result.rampClose = deriveRamp(motionConfig.ui.decelSmoothness, safeDistance);
-    result.braking = deriveBraking(motionConfig.ui.slowdownDistance, safeDistance);
-  } else {
-    result.maxSpeedOpen = constrain(result.maxSpeedOpen, 20, 2000);
-    result.maxSpeedClose = constrain(result.maxSpeedClose, 20, 2000);
-    if (result.minSpeed <= 0) result.minSpeed = mapMinSpeed(motionConfig.ui.brakingFeel);
-    if (result.rampOpen.mode != "time" && result.rampOpen.mode != "distance") {
-      result.rampOpen.mode = "distance";
-    }
-    if (result.rampClose.mode != "time" && result.rampClose.mode != "distance") {
-      result.rampClose.mode = "distance";
-    }
-    if (result.rampOpen.mode == "distance" && result.rampOpen.value > safeDistance) {
-      result.rampOpen.value = safeDistance;
-    }
-    if (result.rampClose.mode == "distance" && result.rampClose.value > safeDistance) {
-      result.rampClose.value = safeDistance;
-    }
-    if (result.rampOpen.value <= 0.0f) result.rampOpen.value = 0.1f;
-    if (result.rampClose.value <= 0.0f) result.rampClose.value = 0.1f;
-    if (result.braking.startDistanceOpen < 0.0f) result.braking.startDistanceOpen = 0.0f;
-    if (result.braking.startDistanceClose < 0.0f) result.braking.startDistanceClose = 0.0f;
-    if (result.braking.startDistanceOpen > safeDistance * 0.5f) {
-      result.braking.startDistanceOpen = safeDistance * 0.5f;
-    }
-    if (result.braking.startDistanceClose > safeDistance * 0.5f) {
-      result.braking.startDistanceClose = safeDistance * 0.5f;
-    }
-    if (result.braking.force < 0) result.braking.force = 0;
-    if (result.braking.force > 100) result.braking.force = 100;
-    if (result.braking.mode != "coast" && result.braking.mode != "active" && result.braking.mode != "hold") {
-      result.braking.mode = "active";
-    }
+  if (motionConfig.mode == "simple") {
+    return buildSimpleProfile(motionConfig.simple, safeDistance, driveMax, lead);
   }
 
-  int limitSpeed = std::min(result.maxSpeedOpen, result.maxSpeedClose);
-  if (limitSpeed <= 0) limitSpeed = max(result.maxSpeedOpen, result.maxSpeedClose);
+  MotionAdvancedConfig result = motionConfig.advanced;
+  const bool useAdvanced = motionConfig.mode == "custom" ||
+                           (motionConfig.mode != "simple" && motionConfig.expert);
+  if (!useAdvanced) {
+    const int fallbackOpen = result.maxSpeedOpen > 0 ? result.maxSpeedOpen : 220;
+    const int fallbackClose = result.maxSpeedClose > 0 ? result.maxSpeedClose : 220;
+    return deriveLegacyUiProfile(motionConfig.ui, safeDistance, fallbackOpen, fallbackClose);
+  }
+
+  result.maxSpeedOpen = constrain(result.maxSpeedOpen, 20, 2000);
+  result.maxSpeedClose = constrain(result.maxSpeedClose, 20, 2000);
+  if (result.minSpeed <= 0) result.minSpeed = mapMinSpeed(motionConfig.ui.brakingFeel);
+  if (result.rampOpen.mode != "time" && result.rampOpen.mode != "distance") {
+    result.rampOpen.mode = "distance";
+  }
+  if (result.rampClose.mode != "time" && result.rampClose.mode != "distance") {
+    result.rampClose.mode = "distance";
+  }
+  if (result.rampOpen.mode == "distance" && result.rampOpen.value > safeDistance) {
+    result.rampOpen.value = safeDistance;
+  }
+  if (result.rampClose.mode == "distance" && result.rampClose.value > safeDistance) {
+    result.rampClose.value = safeDistance;
+  }
+  if (result.rampOpen.value <= 0.0f) result.rampOpen.value = 0.1f;
+  if (result.rampClose.value <= 0.0f) result.rampClose.value = 0.1f;
+  if (result.braking.startDistanceOpen < 0.0f) result.braking.startDistanceOpen = 0.0f;
+  if (result.braking.startDistanceClose < 0.0f) result.braking.startDistanceClose = 0.0f;
+  if (result.braking.startDistanceOpen > safeDistance * 0.5f) {
+    result.braking.startDistanceOpen = safeDistance * 0.5f;
+  }
+  if (result.braking.startDistanceClose > safeDistance * 0.5f) {
+    result.braking.startDistanceClose = safeDistance * 0.5f;
+  }
+  if (result.braking.force < 0) result.braking.force = 0;
+  if (result.braking.force > 100) result.braking.force = 100;
+  if (result.braking.mode != "coast" && result.braking.mode != "active" && result.braking.mode != "hold") {
+    result.braking.mode = "active";
+  }
+
+  const int limitSpeed = std::min(result.maxSpeedOpen, result.maxSpeedClose);
   if (result.minSpeed >= limitSpeed) {
-    result.minSpeed = max(10, limitSpeed - 10);
+    result.minSpeed = std::max(10, limitSpeed - 10);
   }
   if (result.minSpeed <= 0) result.minSpeed = 10;
+  return result;
+}
 
+void ConfigManager::normalizeMotionConfig(bool modeProvided) {
+  bool changed = false;
+  const float maxDistance = gateConfig.maxDistance > 0.0f ? gateConfig.maxDistance : gateConfig.totalDistance;
+  const float safeDistance = ensurePositive(maxDistance, 12.0f);
+  const int driveMax = isHoverDriveType(motorConfig.driverType) ? hoverUartConfig.maxSpeed : motorConfig.pwmMax;
+  const float lead = motionLeadFactor(motorConfig.driverType);
+
+  String mode = modeProvided ? normalizeLabel(motionConfig.mode) : "";
+  if (!modeProvided || (mode != "simple" && mode != "custom")) {
+    // Old config or invalid mode: preserve the effective behaviour by freezing
+    // the legacy ui-derived profile (expert=false) or keeping advanced
+    // (expert=true), then switch to custom.
+    if (!motionConfig.expert) {
+      const int fallbackOpen = motionConfig.advanced.maxSpeedOpen > 0 ? motionConfig.advanced.maxSpeedOpen : 220;
+      const int fallbackClose = motionConfig.advanced.maxSpeedClose > 0 ? motionConfig.advanced.maxSpeedClose : 220;
+      motionConfig.advanced = deriveLegacyUiProfile(motionConfig.ui, safeDistance, fallbackOpen, fallbackClose);
+    }
+    motionConfig.mode = "custom";
+    changed = true;
+    Serial.println("[motion] migrated config to mode=custom");
+  } else if (motionConfig.mode != mode) {
+    motionConfig.mode = mode;
+    changed = true;
+  }
+
+  // expert is legacy/rollback only: old firmware ignores mode/simple and uses
+  // advanced when expert=true.  Keep it true for simple and custom.
   if (!motionConfig.expert) {
-    // ensure braking force/mode follow defaults
-    if (motionConfig.ui.brakingFeel.length() == 0) {
-      result.braking.force = 50;
-      result.braking.mode = "active";
+    motionConfig.expert = true;
+    changed = true;
+  }
+
+  if (motionConfig.mode == "simple") {
+    const int pOpen = clampSimplePct(motionConfig.simple.speedPctOpen);
+    const int pClose = clampSimplePct(motionConfig.simple.speedPctClose);
+    const String character = normalizeSimpleCharacter(motionConfig.simple.character);
+    if (pOpen != motionConfig.simple.speedPctOpen) {
+      motionConfig.simple.speedPctOpen = pOpen;
+      changed = true;
+    }
+    if (pClose != motionConfig.simple.speedPctClose) {
+      motionConfig.simple.speedPctClose = pClose;
+      changed = true;
+    }
+    if (character != motionConfig.simple.character) {
+      motionConfig.simple.character = character;
+      changed = true;
+    }
+
+    const MotionAdvancedConfig eff = buildSimpleProfile(motionConfig.simple, safeDistance, driveMax, lead);
+    if (!motionAdvancedEqual(eff, motionConfig.advanced)) {
+      motionConfig.advanced = eff;
+      changed = true;
+    }
+  } else {
+    // custom: persist only the clamps that motionProfile()/the driver already
+    // apply at runtime, so normalisation cannot change the actual movement.
+    int newOpen = motionConfig.advanced.maxSpeedOpen;
+    int newClose = motionConfig.advanced.maxSpeedClose;
+    if (newOpen < MotionLimits::kMaxSpeedMin) newOpen = MotionLimits::kMaxSpeedMin;
+    if (newOpen > MotionLimits::kMaxSpeedAbsMax) newOpen = MotionLimits::kMaxSpeedAbsMax;
+    if (driveMax > 0 && newOpen > driveMax) newOpen = driveMax;
+    if (newClose < MotionLimits::kMaxSpeedMin) newClose = MotionLimits::kMaxSpeedMin;
+    if (newClose > MotionLimits::kMaxSpeedAbsMax) newClose = MotionLimits::kMaxSpeedAbsMax;
+    if (driveMax > 0 && newClose > driveMax) newClose = driveMax;
+    if (newOpen != motionConfig.advanced.maxSpeedOpen) {
+      motionConfig.advanced.maxSpeedOpen = newOpen;
+      changed = true;
+    }
+    if (newClose != motionConfig.advanced.maxSpeedClose) {
+      motionConfig.advanced.maxSpeedClose = newClose;
+      changed = true;
+    }
+
+    const int limitSpeed = std::min(newOpen, newClose);
+    int newMin = motionConfig.advanced.minSpeed;
+    if (newMin <= 0) newMin = mapMinSpeed(motionConfig.ui.brakingFeel);
+    if (newMin >= limitSpeed) newMin = std::max(10, limitSpeed - 10);
+    if (newMin < 1) newMin = 10;
+    if (newMin != motionConfig.advanced.minSpeed) {
+      motionConfig.advanced.minSpeed = newMin;
+      changed = true;
+    }
+
+    int newForce = motionConfig.advanced.braking.force;
+    if (newForce < 0) newForce = 0;
+    if (newForce > MotionLimits::kForceMaxPct) newForce = MotionLimits::kForceMaxPct;
+    if (newForce != motionConfig.advanced.braking.force) {
+      motionConfig.advanced.braking.force = newForce;
+      changed = true;
     }
   }
 
-  return result;
+  motionConfigNeedsPersist = changed;
 }
 
 bool ConfigManager::addRemote(unsigned long serial, const String& name) {

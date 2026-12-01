@@ -1,4 +1,4 @@
-﻿#include <Arduino.h>
+#include <Arduino.h>
 #include <LittleFS.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
@@ -1777,6 +1777,8 @@ void fillDiagnostics(JsonObject& out) {
   otaObj["ip"] = WiFiManager.isConnected() ? WiFi.localIP().toString() : "";
   otaObj["freeSketchSpace"] = ESP.getFreeSketchSpace();
   out["build"] = FW_VERSION;
+  out["buildCommit"] = GATEOS_REVISION;
+  out["buildChip"] = ESP.getChipModel();
 
   JsonObject homingObj = out.createNestedObject("homing");
   homingObj["active"] = homingActive;
@@ -1881,6 +1883,8 @@ void fillStatus(JsonObject& out) {
   otaObj["ip"] = WiFiManager.isConnected() ? WiFi.localIP().toString() : "";
   otaObj["freeSketchSpace"] = ESP.getFreeSketchSpace();
   out["build"] = FW_VERSION;
+  out["buildCommit"] = GATEOS_REVISION;
+  out["buildChip"] = ESP.getChipModel();
 
   JsonObject hbObj = out.createNestedObject("hb");
   if (motor && motor->isHoverUart() && motor->hoverEnabled()) {
@@ -2735,6 +2739,17 @@ void gateTask(void* pvParameters) {
 
     // gate->loop(): level-based stop, over-current, stall, status publish.
     if (gate) gate->loop();
+
+    // A telemetry-stall stop may indicate that the motion ended before the
+    // requested endpoint.  Do not keep claiming a certain position in that case.
+    static GateStopReason lastPostStopReason = GATE_STOP_NONE;
+    const GateStopReason currentStopReason = gate ? gate->getLastStopReason() : GATE_STOP_NONE;
+    if (currentStopReason != lastPostStopReason) {
+      lastPostStopReason = currentStopReason;
+      if (currentStopReason == GATE_STOP_TELEMETRY_STALL && startupPositionCertain) {
+        invalidatePositionReference("motion_finished_off_target");
+      }
+    }
 
     // Detect hoverboard restarts (odometer reset) -> position no longer valid.
     checkHoverLinkReference(nowMs);

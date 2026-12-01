@@ -235,6 +235,9 @@ private:
   GateErrorCode errorCode = GATE_ERR_NONE;
   float lastProgressPos = 0.0f;
   float controlPosition = 0.0f;
+  // Requested endpoint for the current move.  Kept separately because
+  // status.targetPosition is also updated by the position tracker.
+  float moveTargetPosition_ = 0.0f;
   // controlPosition recorded at the start of each move; used by soft-limit check
   // to prevent immediate fire when gate starts from within the soft-limit zone.
   float moveStartControlPos_ = 0.0f;
