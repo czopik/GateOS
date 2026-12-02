@@ -546,6 +546,14 @@ bool GateController::startMove(GateMoveDirection dir, float target, GateState ne
     return false;
   }
   const bool forward = dir == GateMoveDirection::Open;
+  if (!forward && lastObstacle) return false;
+  if (motor && motor->isHoverUart() && status.lastMoveMs != 0 &&
+      lastDirection != (forward ? 1 : -1)) {
+    const HoverTelemetry& tel = motor->hoverTelemetry();
+    if (tel.lastTelMs == 0 || (uint32_t)(millis() - tel.lastTelMs) > 160 ||
+        abs(tel.rpm) > 10 || motor->hoverLastCmdSpeed() != 0 ||
+        (uint32_t)(millis() - status.lastMoveMs) < 160) return false;
+  }
   if (!bypassOCCooldown && overCurrentCooldownUntilMs != 0 && millis() < overCurrentCooldownUntilMs) {
     const int requestedDir = forward ? 1 : -1;
     if (requestedDir == overCurrentBlockedDirection_) {
@@ -1085,7 +1093,7 @@ bool GateController::canMove(bool bypassOCCooldown) const {
     const HoverTelemetry& tel = motor->hoverTelemetry();
     if (tel.fault != 0) return false;
     const uint32_t kHoverTelTimeoutMs = cfg ? cfg->gateConfig.telemetryTimeoutMs : 1200;
-    if (tel.lastTelMs != 0 && motor->hoverTelemetryTimedOut(millis(), kHoverTelTimeoutMs)) {
+    if (tel.lastTelMs == 0 || motor->hoverTelemetryTimedOut(millis(), kHoverTelTimeoutMs)) {
       return false;
     }
   }

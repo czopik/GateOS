@@ -1,4 +1,5 @@
 #include <iostream>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -167,7 +168,7 @@ int main() {
     ScenarioGate gate;
     gate.ctx.maxDistance = 5.0f;
     gate.limitOpenHit();
-    bool ok = validateMoveDirection(gate.ctx, GateMoveDirection::Open) == GateMoveBlockReason::FullyOpen;
+    bool ok = validateMoveDirection(gate.ctx, GateMoveDirection::Open) == GateMoveBlockReason::LimitOpenActive;
     results.push_back(expect(ok, "open_limit_blocks_open", "active/open latched end blocks OPEN"));
   }
 
@@ -175,8 +176,29 @@ int main() {
     ScenarioGate gate;
     gate.ctx.maxDistance = 5.0f;
     gate.limitCloseHit();
-    bool ok = validateMoveDirection(gate.ctx, GateMoveDirection::Close) == GateMoveBlockReason::FullyClosed;
+    bool ok = validateMoveDirection(gate.ctx, GateMoveDirection::Close) == GateMoveBlockReason::LimitCloseActive;
     results.push_back(expect(ok, "close_limit_blocks_close", "active/closed latched end blocks CLOSE"));
+  }
+
+  {
+    std::mt19937 rng(20261202);
+    std::uniform_real_distribution<float> position(0.001f, 4.999f);
+    bool ok = true;
+    for (int i = 0; i < 128; ++i) {
+      ScenarioGate gate;
+      gate.ctx.maxDistance = 5.0f;
+      gate.ctx.position = position(rng);
+      gate.ctx.moving = true;
+      gate.ctx.lastDirection = (i % 2 == 0) ? 1 : -1;
+      const auto expected = gate.ctx.lastDirection > 0 ? "close" : "open";
+      const bool stopped = gate.commandToggle() == "stop";
+      gate.ctx.pendingStop = true;
+      const bool blockedWhileStopping = gate.commandToggle() == "blocked";
+      gate.ctx.pendingStop = false;
+      const bool reversed = gate.commandToggle() == expected;
+      ok = ok && stopped && blockedWhileStopping && reversed;
+    }
+    results.push_back(expect(ok, "toggle_random_stop_and_reverse", "128 positions, seed 20261202, both directions"));
   }
 
   {

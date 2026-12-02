@@ -24,7 +24,7 @@ typedef void(*RemoteStateCb)(JsonObject& out);
 typedef void(*DiagnosticsCb)(JsonObject& out);
 typedef bool(*GateCalibrateCb)(const char* mode);
 typedef bool(*OtaActiveCb)();
-typedef void(*OtaHttpStateCb)(bool active);
+typedef bool(*OtaHttpStateCb)(bool active);
 typedef bool(*GateBusyCb)();
 
 class MotorController;

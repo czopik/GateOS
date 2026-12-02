@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include "config_manager.h"
+#include "hover_position_filter.h"
 
 class MotorController;
 class GateController;
@@ -54,10 +55,7 @@ private:
   int hallPinActive_ = -1;
   bool hallAttached_ = false;
 
-  // Hover filter state (reset in initializeFromConfig)
-  bool posFilterInit_ = false;
-  float pos_f_ = 0.0f;
-  uint32_t lastTelMsFilter_ = 0;
+  HoverPositionFilter hoverFilter_;
 
   int positionPercent_ = -1;
   float positionMeters_ = 0.0f;

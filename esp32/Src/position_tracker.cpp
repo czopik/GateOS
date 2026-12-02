@@ -75,11 +75,7 @@ void PositionTracker::initializeFromConfig() {
     hoverOffsetValid_  = false;
   }
 
-  // FIX B-06: explicit reset of hover filter state so a second call
-  //           (OTA, soft-reset, config reload) starts clean.
-  posFilterInit_   = false;
-  pos_f_           = 0.0f;
-  lastTelMsFilter_ = 0;
+  hoverFilter_ = HoverPositionFilter{};
 
   syncConfigPosition();
   syncGatePosition();
@@ -177,10 +173,12 @@ bool PositionTracker::calibrateToMode(const char* mode, bool calibrationRunning)
         hoverOffsetMeters_ = -pos_raw;
         hoverOffsetValid_  = true;
         cfg_->gateConfig.hbOriginDistMm = tel.distMm;
+        hoverFilter_.reset(0.0f, (uint32_t)tel.lastTelMs);
       } else if (setMax && maxDistanceMeters_ > 0.0f) {
         hoverOffsetMeters_ = maxDistanceMeters_ - pos_raw;
         hoverOffsetValid_  = true;
         cfg_->gateConfig.hbOriginDistMm = (int32_t)lroundf((float)tel.distMm - maxDistanceMeters_ * 1000.0f / hbS2);
+        hoverFilter_.reset(maxDistanceMeters_, (uint32_t)tel.lastTelMs);
       }
     }
   }
@@ -395,27 +393,7 @@ void PositionTracker::updatePosition(bool calibrationRunning) {
         return;
       }
 
-      // FIX B-06: use class member fields instead of static locals
-      float dt = 0.0f;
-      if (lastTelMsFilter_ != 0 && (uint32_t)tel.lastTelMs >= lastTelMsFilter_) {
-        dt = (float)(tel.lastTelMs - (long)lastTelMsFilter_) / 1000.0f;
-      }
-      const float vMax_m_s = 1.5f;
-      const float maxJump  = (dt > 0.0f) ? (vMax_m_s * dt * 1.5f) : 0.20f;
-
-      if (!posFilterInit_) {
-        pos_f_        = pos_raw_adj;
-        posFilterInit_ = true;
-      } else {
-        const float diff = fabsf(pos_raw_adj - pos_f_);
-        if (diff <= maxJump) {
-          const float alpha = 0.25f;
-          pos_f_ = pos_f_ + alpha * (pos_raw_adj - pos_f_);
-          if (!isfinite(pos_f_)) {
-            pos_f_ = pos_raw_adj;
-          }
-        }
-      }
+      const uint32_t frameMs = (uint32_t)tel.lastTelMs;
 
       if (resyncClose || resyncOpen) {
         if (resyncClose) {
@@ -429,14 +407,11 @@ void PositionTracker::updatePosition(bool calibrationRunning) {
         }
         if (hoverOffsetValid_) {
           pos_raw_adj  = pos_raw + hoverOffsetMeters_;
-          pos_f_       = pos_raw_adj;
-          posFilterInit_ = true;
+          hoverFilter_.reset(pos_raw_adj, frameMs);
         }
       }
 
-      lastTelMsFilter_ = (uint32_t)tel.lastTelMs;
-
-      positionMeters_    = pos_f_;
+      positionMeters_    = hoverFilter_.update(pos_raw_adj, frameMs);
       positionMetersRaw_ = pos_raw_adj;
 
       if (positionMeters_ < 0.0f) positionMeters_ = 0.0f;
@@ -462,10 +437,9 @@ void PositionTracker::updatePosition(bool calibrationRunning) {
           const int32_t newOrigin = (int32_t)lroundf(pos_raw * 1000.0f);
           if (abs(newOrigin - cfg_->gateConfig.hbOriginDistMm) > 20)
             cfg_->gateConfig.hbOriginDistMm = newOrigin;
-          pos_f_             = 0.0f;
+          hoverFilter_.reset(0.0f, frameMs);
           positionMeters_    = 0.0f;
           positionMetersRaw_ = 0.0f;
-          posFilterInit_     = true;
         } else if (positionMeters_ >= (maxDistanceMeters_ - endEps) &&
                    fabsf(maxDistanceMeters_ - pos_raw_adj) <= snapWindow) {
           hoverOffsetMeters_ = maxDistanceMeters_ - pos_raw;
@@ -473,10 +447,9 @@ void PositionTracker::updatePosition(bool calibrationRunning) {
           const int32_t newOrigin = (int32_t)lroundf((pos_raw - maxDistanceMeters_) * 1000.0f);
           if (abs(newOrigin - cfg_->gateConfig.hbOriginDistMm) > 20)
             cfg_->gateConfig.hbOriginDistMm = newOrigin;
-          pos_f_             = maxDistanceMeters_;
+          hoverFilter_.reset(maxDistanceMeters_, frameMs);
           positionMeters_    = maxDistanceMeters_;
           positionMetersRaw_ = maxDistanceMeters_;
-          posFilterInit_     = true;
         }
       }
       positionPercent_ = (maxDistanceMeters_ > 0.0f) ?

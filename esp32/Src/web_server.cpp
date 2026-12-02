@@ -43,11 +43,27 @@ bool isCriticalApiPath(const String& url) {
          url == "/api/fslist" ||
          url == "/api/fs_status" ||
          url == "/api/diagnostics" ||
+         url == "/api/control" ||
+         url == "/api/move" ||
+         url == "/api/gate/calibrate" ||
+         url == "/control" ||
          url == "/api/ota/upload" ||
          url == "/api/ota/fs" ||
          url == "/api/factory_reset" ||
          url == "/api/factory-reset" ||
          url == "/api/reboot";
+}
+
+bool isPublicUiPath(const String& url) {
+  static const char* const assets[] = {
+    "/", "/index.html", "/control.html", "/settings.html", "/sensors.html",
+    "/remotes.html", "/control.js", "/settings.js", "/sensors.js", "/remotes.js",
+    "/script.js", "/webui-core.js", "/motion-phase.js", "/styles.css", "/favicon.ico"
+  };
+  for (const char* asset : assets) {
+    if (url == asset) return true;
+  }
+  return false;
 }
 
 
@@ -411,7 +427,10 @@ void WebServerManager::handleOtaChunk(int command, const char* tag, AsyncWebServ
     if (gateBusyCb && gateBusyCb()) { strncpy(otaHttpErr, "gate_moving", sizeof(otaHttpErr) - 1); return; }
     if (request->contentLength() == 0) { strncpy(otaHttpErr, "empty_upload", sizeof(otaHttpErr) - 1); return; }
     Serial.printf("[%s] Start: %s size=%u\n", tag, filename.c_str(), (unsigned)request->contentLength());
-    if (otaHttpStateCb) otaHttpStateCb(true);   // stop gate + block commands
+    if (!otaHttpStateCb || !otaHttpStateCb(true)) {
+      strncpy(otaHttpErr, "stop_not_confirmed", sizeof(otaHttpErr) - 1);
+      return;
+    }
     otaHttpUploadStarted = true;
     otaHttpLastChunkMs = millis();
     if (!Update.begin(UPDATE_SIZE_UNKNOWN, command)) {
@@ -469,7 +488,8 @@ void WebServerManager::handleOtaDone(AsyncWebServerRequest* request, const char*
     if (Update.isRunning()) Update.abort();
     otaHttpFinish(false, "incomplete_upload");
   }
-  const int code = strcmp(otaHttpErr, "gate_moving") == 0 ? 409 : 500;
+  const int code = strcmp(otaHttpErr, "gate_moving") == 0 ||
+                   strcmp(otaHttpErr, "stop_not_confirmed") == 0 ? 409 : 500;
   request->send(code, "application/json",
                 String("{\"ok\":false,\"target\":\"") + target + "\",\"error\":\"" +
                 (otaHttpErr[0] ? otaHttpErr : "update_failed") + "\"}");
@@ -1200,8 +1220,8 @@ void WebServerManager::setupRoutes() {
     if (!isAuthorized(request)) { sendUnauthorized(request); return; }
     stats.apiReqCount++;
     stats.lastApiReqMs = millis();
-    // Diagnostics can grow over time; keep generous headroom to avoid truncation.
-    DynamicJsonDocument doc(6144);
+    // Include the per-phase loop timing snapshot without growing /api/status.
+    DynamicJsonDocument doc(7168);
     if (doc.capacity() == 0) {
       request->send(503, "application/json", "{\"status\":\"error\",\"error\":\"low_memory\"}");
       return;
@@ -1452,7 +1472,7 @@ void WebServerManager::setupRoutes() {
 
   server.onNotFound([](AsyncWebServerRequest *request){
     String url = request->url();
-    if (url.startsWith("/api") || url.startsWith("/ws")) {
+    if (request->method() != HTTP_GET || !isPublicUiPath(url)) {
       request->send(404, "text/plain", "Not found");
       return;
     }
@@ -1503,15 +1523,13 @@ void WebServerManager::setupRoutes() {
     }
   });
 
-  server.addHandler(&ws);
+  // Keep clients on the HTTP polling fallback. The current WebSocket library
+  // can abort the firmware when allocating a broadcast buffer under load.
 
   server.serveStatic("/", LittleFS, "/")
     .setDefaultFile("index.html")
     .setCacheControl("max-age=300, public")
-    .setFilter([](AsyncWebServerRequest* request) {
-      String url = request->url();
-      return !url.startsWith("/api") && !url.startsWith("/ws");
-    });
+    .setFilter([](AsyncWebServerRequest* request) { return isPublicUiPath(request->url()); });
 }
 
 void WebServerManager::setLearnCallback(LearnCb cb) {

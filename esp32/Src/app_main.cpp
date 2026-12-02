@@ -6,6 +6,7 @@
 #include <ArduinoOTA.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
+#include <atomic>
 #include <map>
 #include <math.h>
 #include <esp_task_wdt.h>
@@ -185,10 +186,8 @@ static constexpr uint32_t GATE_NOTIFY_EMERGENCY      = (1u << 1);
 static constexpr uint32_t GATE_NOTIFY_LIMIT_OPEN     = (1u << 2);
 static constexpr uint32_t GATE_NOTIFY_LIMIT_CLOSE    = (1u << 3);
 static constexpr uint32_t GATE_NOTIFY_LIMITS_INVALID = (1u << 4);  // both limits active simultaneously
-static constexpr uint32_t GATE_NOTIFY_OBSTACLE       = (1u << 5);  // obstacle sensor state changed
 static SemaphoreHandle_t  emergencyStopAckSem         = nullptr;
-// Carries the obstacle active/clear state for GATE_NOTIFY_OBSTACLE; written before xTaskNotify.
-static volatile bool      obstacleNotifyActive        = false;
+static std::atomic<bool> localStopHeld{false};
 static volatile bool      inputsInitialized           = false;
 // Set in setup() after inputManager.begin(); GateTask polls inputs only after.
 static volatile bool      inputsSetupDone             = false;
@@ -232,6 +231,46 @@ static volatile bool configApplyPausing = false;
 static volatile bool configApplyPaused  = false;
 static volatile uint32_t mainLoopHeartbeatMs = 0;
 static volatile uint32_t gateTaskHeartbeatMs = 0;
+
+enum class LoopPhase : uint8_t { Wifi, Config, Mqtt, ArduinoOta, OtaGuard, WebSocket, WebMaintenance, Count };
+struct LoopPhaseTiming {
+  uint32_t calls;
+  uint32_t lastUs;
+  uint32_t maxUs;
+};
+static constexpr const char* loopPhaseNames[] = {
+  "wifi", "configApply", "mqtt", "arduinoOta", "otaGuard", "webSocket", "webMaintenance"
+};
+static constexpr size_t loopPhaseCount = static_cast<size_t>(LoopPhase::Count);
+static_assert(sizeof(loopPhaseNames) / sizeof(loopPhaseNames[0]) == loopPhaseCount);
+static LoopPhaseTiming loopTimings[loopPhaseCount] = {};
+static portMUX_TYPE loopTimingMux = portMUX_INITIALIZER_UNLOCKED;
+static LoopPhase activeLoopPhase = LoopPhase::Count;
+static uint32_t activeLoopStartUs = 0;
+
+class ScopedLoopTiming {
+public:
+  explicit ScopedLoopTiming(LoopPhase phase) : startUs_(micros()) {
+    portENTER_CRITICAL(&loopTimingMux);
+    activeLoopPhase = phase;
+    activeLoopStartUs = startUs_;
+    portEXIT_CRITICAL(&loopTimingMux);
+  }
+
+  ~ScopedLoopTiming() {
+    const uint32_t elapsedUs = micros() - startUs_;
+    portENTER_CRITICAL(&loopTimingMux);
+    auto& timing = loopTimings[static_cast<size_t>(activeLoopPhase)];
+    ++timing.calls;
+    timing.lastUs = elapsedUs;
+    if (elapsedUs > timing.maxUs) timing.maxUs = elapsedUs;
+    activeLoopPhase = LoopPhase::Count;
+    portEXIT_CRITICAL(&loopTimingMux);
+  }
+
+private:
+  const uint32_t startUs_;
+};
 RTC_DATA_ATTR static uint32_t rtcBootCount = 0;
 RTC_DATA_ATTR static uint32_t rtcLastResetReason = 0;
 static uint32_t prevRtcResetReason = 0;
@@ -1091,17 +1130,25 @@ void drainEventQueue() {
 }
 
 // HTTP OTA (/api/ota/upload, /api/ota/fs) start/stop - called from the web task.
-void onHttpOtaState(bool active) {
+bool onHttpOtaState(bool active) {
   if (active) {
     otaActive = true;
     otaProgress = 0;
     otaError[0] = '\0';
     pushEvent("info", "ota http start");
-    if (gateTaskHandle && emergencyStopAckSem) {
-      xTaskNotify(gateTaskHandle, GATE_NOTIFY_EMERGENCY, eSetBits);
-      if (xSemaphoreTake(emergencyStopAckSem, pdMS_TO_TICKS(100)) != pdTRUE) {
-        Serial.println("[OTA-HTTP] WARNING: emergency stop ack timeout");
-      }
+    if (!gateTaskHandle || !emergencyStopAckSem) {
+      otaActive = false;
+      otaProgress = -1;
+      return false;
+    }
+    xSemaphoreTake(emergencyStopAckSem, 0);
+    xTaskNotify(gateTaskHandle, GATE_NOTIFY_EMERGENCY, eSetBits);
+    if (xSemaphoreTake(emergencyStopAckSem, pdMS_TO_TICKS(100)) != pdTRUE ||
+        homingActive || (gate && gate->isMoving())) {
+      otaActive = false;
+      otaProgress = -1;
+      Serial.println("[OTA-HTTP] aborted: stop not confirmed");
+      return false;
     }
     if (gate) gate->setOtaActive(true);
   } else {
@@ -1109,6 +1156,7 @@ void onHttpOtaState(bool active) {
     otaProgress = -1;
     if (gate) gate->setOtaActive(false);
   }
+  return true;
 }
 
 bool isGateBusyForConfigWrite() {
@@ -1494,16 +1542,8 @@ void handleInputs() {
     pushEvent("warn", "stop input");
   }
 
-  if (ev.obstacleChanged) {
-    if (photocellEnabled) {
-      // v2.1: route gate mutation via GATE_NOTIFY_OBSTACLE + volatile state.
-      // Main loop: push conservative event. GateTask: calls gate->onObstacle().
-      obstacleNotifyActive = ev.obstacleActive;
-      if (gateTaskHandle) xTaskNotify(gateTaskHandle, GATE_NOTIFY_OBSTACLE, eSetBits);
-      if (ev.obstacleActive) {
-        pushEvent("warn", "obstacle detected");
-      }
-    }
+  if (photocellEnabled && ev.obstacleChanged && ev.obstacleActive) {
+    pushEvent("warn", "obstacle detected");
   }
 
   if (ev.limitsInvalid) {
@@ -1647,6 +1687,21 @@ static void fillRuntimeSnapshot(JsonObject& runtimeObj, const WebRuntimeStats& w
 }
 
 void fillDiagnostics(JsonObject& out) {
+  LoopPhaseTiming snapshot[loopPhaseCount];
+  portENTER_CRITICAL(&loopTimingMux);
+  memcpy(snapshot, loopTimings, sizeof(snapshot));
+  const auto phase = activeLoopPhase;
+  const uint32_t phaseAgeUs = phase == LoopPhase::Count ? 0 : micros() - activeLoopStartUs;
+  portEXIT_CRITICAL(&loopTimingMux);
+  JsonObject timings = out.createNestedObject("loopTiming");
+  timings["active"] = phase == LoopPhase::Count ? "idle" : loopPhaseNames[static_cast<size_t>(phase)];
+  timings["activeUs"] = phaseAgeUs;
+  for (size_t i = 0; i < loopPhaseCount; ++i) {
+    JsonObject item = timings.createNestedObject(loopPhaseNames[i]);
+    item["calls"] = snapshot[i].calls;
+    item["lastUs"] = snapshot[i].lastUs;
+    item["maxUs"] = snapshot[i].maxUs;
+  }
   const WebRuntimeStats ws = webserver.runtimeStats();
   const uint32_t nowMs = millis();
   JsonObject runtimeObj = out.createNestedObject("runtime");
@@ -1800,6 +1855,7 @@ void fillStatus(JsonObject& out) {
   fillRuntimeSnapshot(runtimeObj, ws, nowMs);
 
   JsonObject gateObj = out.createNestedObject("gate");
+  gateObj["positionCertain"] = startupPositionCertain;
   if (gate) {
     const GateStatus& st = gate->getStatus();
     gateObj["state"] = effectiveGateStateString();
@@ -2008,6 +2064,7 @@ void fillStatus(JsonObject& out) {
 
 void fillStatusLite(JsonObject& out) {
   syncLegacyPositionState();
+  out["positionCertain"] = startupPositionCertain;
   if (gate) {
     const GateStatus& st = gate->getStatus();
     out["state"] = effectiveGateStateString();
@@ -2087,9 +2144,10 @@ static bool isMoveCommand(const char* action) {
 
 // If the gate position is unknown and we are waiting for the user, a movement
 // command starts the slow reference search (towards OPEN) instead of being
-// rejected.  Safe to call from any task (flag is a volatile bool).
+// rejected. Called only by GateTask.
 static bool tryStartHomingByCommand(const char* action) {
-  if (!startupHomingEnabled || startupPositionCertain || startupSafetyLocked) return false;
+  if (!startupHomingEnabled || startupPositionCertain || startupSafetyLocked ||
+      otaActive || inputManager.stopActive()) return false;
   if (homingActive || !isMoveCommand(action)) return false;
   // Start when waiting for the user, or retry after a failed homing attempt
   // (homingChecked) which would otherwise block the gate until reboot.
@@ -2330,20 +2388,17 @@ ControlResult handleControlWrapper(const String& action) {
   // === v2.1 FIX B: "stop" routed via xTaskNotify — no volatile flag, no direct gate->stop().
   // GateTask processes GATE_NOTIFY_STOP within ≤10 ms (one cycle).
   if (action == "stop") {
-    const bool wasMoving = gate && gate->isMoving();  // bool read: atomic on Xtensa
-    if (gateTaskHandle) xTaskNotify(gateTaskHandle, GATE_NOTIFY_STOP, eSetBits);
+    if (!gateTaskHandle) return makeControlResult(false, false, 503, "error", "gate_not_ready");
+    const bool wasMoving = homingActive || (gate && gate->isMoving());
+    xTaskNotify(gateTaskHandle, GATE_NOTIFY_STOP, eSetBits);
     return makeControlResult(true, wasMoving, 200, "ok");
   }
   // Pre-validate startup safety before enqueuing (so we can return an
   // accurate HTTP status to the caller right now).
   if (!gate) return makeControlResult(false, false, 503, "error", "gate_not_ready");
-  const bool isStopCmd = false;  // already handled above
-  if (startupHomingEnabled && !startupPositionCertain && !isStopCmd) {
-    if (tryStartHomingByCommand(action.c_str())) {
-      return makeControlResult(true, true, 202, "homing_started");
-    }
-    pushEvent("warn", "control blocked: homing pending");
-    return makeControlResult(false, false, 409, "blocked", "position_not_referenced");
+  if (homingActive && action == "toggle" && gateTaskHandle) {
+    xTaskNotify(gateTaskHandle, GATE_NOTIFY_STOP, eSetBits);
+    return makeControlResult(true, true, 202, "stop_requested");
   }
   if (startupSafetyLocked) {
     pushEvent("warn", "control blocked: startup safety lock");
@@ -2356,6 +2411,13 @@ ControlResult handleControlWrapper(const String& action) {
   if (otaActive) {
     pushEvent("warn", "control blocked by ota");
     return makeControlResult(false, false, 423, "blocked", "ota_active");
+  }
+  if (startupHomingEnabled && !startupPositionCertain) {
+    if (!isMoveCommand(action.c_str())) {
+      return makeControlResult(false, false, 409, "blocked", "position_not_referenced");
+    }
+    if (sendGateCommand(action.c_str())) return makeControlResult(true, false, 202, "queued");
+    return makeControlResult(false, false, 429, "busy", "command_rate_limited");
   }
   // Enqueue movement command for GateTask
   if (sendGateCommand(action.c_str())) {
@@ -2442,7 +2504,6 @@ void onHcsReceived(unsigned long serial, unsigned long encript, bool btnToggle, 
   lastRemote.known = known;
   lastRemote.authorized = authorized;
 
-  RemoteSeen& seen = lastRemoteMap[serial];
   unsigned long debounceMs = (unsigned long)config.remoteConfig.antiRepeatMs;
   if (debounceMs < 50) debounceMs = 50;
   if (debounceMs > 2000) debounceMs = 2000;
@@ -2477,6 +2538,7 @@ void onHcsReceived(unsigned long serial, unsigned long encript, bool btnToggle, 
   // Debounce: accept toggle or green (fallback) to avoid "dead" buttons.
   bool actionToggle = btnToggle || btnGreen;
   if (!actionToggle) return;
+  RemoteSeen& seen = lastRemoteMap[serial];
   if (now - seen.lastActionMs < debounceMs) return;
   if (seen.encript == encript) return;
   seen.lastActionMs = now;
@@ -2510,16 +2572,15 @@ void testCallback(unsigned long serial, unsigned long encript, bool btnT, bool b
 }
 
 void setupOta() {
-  if (!config.otaConfig.enabled || otaReady) return;
+  // The token-authenticated HTTP upload remains available without ArduinoOTA.
+  if (!config.otaConfig.enabled || config.otaConfig.password.isEmpty() || otaReady) return;
   Serial.printf("[OTA] init enabled=1 host=%s port=%d password=%s\n",
                 config.deviceConfig.hostname.c_str(),
                 config.otaConfig.port,
                 config.otaConfig.password.length() > 0 ? "set" : "empty");
   ArduinoOTA.setHostname(config.deviceConfig.hostname.c_str());
   ArduinoOTA.setPort(config.otaConfig.port);
-  if (config.otaConfig.password.length() > 0) {
-    ArduinoOTA.setPassword(config.otaConfig.password.c_str());
-  }
+  ArduinoOTA.setPassword(config.otaConfig.password.c_str());
   ArduinoOTA.onEnd([]() {
     otaActive = false;
     otaProgress = 100;
@@ -2578,6 +2639,7 @@ static bool sendGateCommand(const char* action) {
     gateCommandIngress.stopNotifications++;
     return true;
   }
+  if (localStopHeld.load(std::memory_order_relaxed)) return false;
 
   const uint32_t nowMs = millis();
   // FIX C1: take the ingress spinlock before reading/writing shared stats.
@@ -2642,6 +2704,24 @@ static void configSaveTask(void* pvParameters) {
   }
 }
 
+static void stopGateTaskMotion(bool forceHard) {
+  if (gateCommandQueue) xQueueReset(gateCommandQueue);
+  if (gate) gate->stop(GATE_STOP_USER);
+  if (motor && (forceHard || homingActive)) {
+    motor->stopHard();
+    if (motor->isHoverUart()) motor->hoverDisarm();
+  }
+  if (homingActive) {
+    setHomingSoftLimitsOverride(false);
+    restoreNormalMotionProfile();
+    homingActive = false;
+    setStartupSafetyState(false, false, "homing_stopped");
+    setHomingResult(HOMING_RESULT_PENDING, HOMING_REASON_WAIT_USER_COMMAND);
+  }
+  homingAwaitCommand = true;
+  homingReadySinceMs = 0;
+}
+
 void gateTask(void* pvParameters) {
   const bool wdtEnabled = config.safetyConfig.watchdogEnabled;
   if (wdtEnabled) {
@@ -2681,19 +2761,25 @@ void gateTask(void* pvParameters) {
     // FIX A: Emergency stop from OTA callback — with ack handshake.
     // OTA sets GATE_NOTIFY_EMERGENCY and waits (≤50 ms) on emergencyStopAckSem.
     // ack is given AFTER gate->stop() + motor->stopHard() + hoverDisarm() complete.
-    if (notifyVal & GATE_NOTIFY_EMERGENCY) {
-      if (gate) gate->stop(GATE_STOP_USER);
-      if (motor) {
-        motor->stopHard();
-        if (motor->isHoverUart()) motor->hoverDisarm();
+    const bool emergency = (notifyVal & GATE_NOTIFY_EMERGENCY) != 0;
+    const bool localStop = inputManager.stopActive();
+    const bool stopWasHeld = localStopHeld.load(std::memory_order_relaxed);
+    localStopHeld.store(localStop, std::memory_order_relaxed);
+    bool stopRequested = emergency || localStop || (notifyVal & GATE_NOTIFY_STOP);
+    if (!stopRequested && homingActive && gateCommandQueue) {
+      GateCmdItem item;
+      // Check queued pilot/MQTT presses before the homing code drives the motor.
+      for (uint8_t i = 0; i < kGateCommandDrainPerCycle &&
+                          xQueueReceive(gateCommandQueue, &item, 0) == pdTRUE; ++i) {
+        if (strcmp(item.action, "toggle") == 0) {
+          stopRequested = true;
+          break;
+        }
       }
-      if (emergencyStopAckSem) xSemaphoreGive(emergencyStopAckSem);  // ack after full stop
     }
-
-    // FIX B: Stop from web/MQTT / stop-button — no ack needed, ≤10 ms latency.
-    // Also handles gate->onStopInput() routed from handleInputs().
-    if (notifyVal & GATE_NOTIFY_STOP) {
-      if (gate) gate->stop(GATE_STOP_USER);
+    if (stopRequested) {
+      stopGateTaskMotion(emergency || (localStop && !stopWasHeld));
+      if (emergency && emergencyStopAckSem) xSemaphoreGive(emergencyStopAckSem);
     }
 
     // Safety: both limits active simultaneously → gate error + stop.
@@ -2702,12 +2788,8 @@ void gateTask(void* pvParameters) {
       if (gate) gate->onLimitsInvalid();
     }
 
-    // Safety: obstacle sensor rising/falling edge — gate->onObstacle() mutates state machine.
-    // Safety override.
-    // obstacleNotifyActive written by main loop before xTaskNotify; volatile guarantees visibility.
-    if (notifyVal & GATE_NOTIFY_OBSTACLE) {
-      if (gate) gate->onObstacle(obstacleNotifyActive);
-    }
+    // Sample the maintained obstacle level before processing movement commands.
+    if (gate) gate->onObstacle(config.sensorsConfig.photocell.enabled && inputManager.obstacleActive());
 
     // Limit rising-edge events routed from handleInputs() via xTaskNotify.
     // onLimitOpen/Close mutate position + state machine — runs in GateTask only.
@@ -2721,13 +2803,13 @@ void gateTask(void* pvParameters) {
     }
 
     // Homing runs exclusively in GateTask (sole motor/gate owner).
-    if (startupHomingEnabled && (!startupPositionCertain || homingActive)) {
+    if (!stopRequested && !otaActive && startupHomingEnabled && (!startupPositionCertain || homingActive)) {
       runGateTaskHoming(nowMs);
     }
 
     // Drain command queue (skipped during active homing to prevent commands
     // from interfering with the homing motor drive).
-    if (!homingActive && gateCommandQueue && gate) {
+    if (!stopRequested && !otaActive && !homingActive && gateCommandQueue && gate) {
       GateCmdItem item;
       uint8_t drained = 0;
       while (drained < kGateCommandDrainPerCycle &&
@@ -2846,7 +2928,6 @@ void setup() {
   positionTracker.initializeFromConfig();
   syncLegacyPositionState();
   xTaskCreatePinnedToCore(gateTask, "GateTask", 6144, NULL, 2, &gateTaskHandle, 0);
-
   setupInputs();
   inputsSetupDone = true;
   updateHallAttachment();
@@ -2885,6 +2966,7 @@ void setup() {
   webserver.setOtaActiveCallback(isOtaActive);
   webserver.setOtaHttpStateCallback(onHttpOtaState);
   webserver.setGateBusyCallback(isGateBusyForConfigWrite);
+
   webserver.begin();
 
   pushEvent("info", "setup done");
@@ -2892,7 +2974,10 @@ void setup() {
 
 void loop() {
   mainLoopHeartbeatMs = millis();
-  WiFiManager.loop();
+  {
+    ScopedLoopTiming timing(LoopPhase::Wifi);
+    WiFiManager.loop();
+  }
   if (hcs) hcs->loop();
 
   if (learnMode && learnModeUntilMs != 0 && (int32_t)(millis() - learnModeUntilMs) >= 0) {
@@ -2918,10 +3003,16 @@ void loop() {
   // v2: runStartupHoming() removed from main loop — homing now runs in GateTask
   // (runGateTaskHoming) as the sole owner of MotorController and GateController.
   updateFsStats(now);
-  processPendingRuntimeConfigApply(now);
+  {
+    ScopedLoopTiming timing(LoopPhase::Config);
+    processPendingRuntimeConfigApply(now);
+  }
 
   mqtt.setConnectAllowed(!homingActive && (!gate || !gate->isMoving()));
-  mqtt.loop();
+  {
+    ScopedLoopTiming timing(LoopPhase::Mqtt);
+    mqtt.loop();
+  }
   bool nowConnected = mqtt.connected();
   bool wifiConnected = WiFiManager.isConnected();
   bool apMode = strcmp(WiFiManager.getModeCString(), "AP") == 0;
@@ -2987,6 +3078,7 @@ void loop() {
                     otaReady ? 1 : 0);
       otaNetDiagLogged = true;
     }
+    ScopedLoopTiming timing(LoopPhase::ArduinoOta);
     setupOta();
     if (otaReady) ArduinoOTA.handle();
   } else if (!config.otaConfig.enabled) {
@@ -2998,6 +3090,7 @@ void loop() {
   if (gate && gate->isMoving()) statusIntervalMs = 500;
   if (now - lastStatusMs > statusIntervalMs) {
     lastStatusMs = now;
+    ScopedLoopTiming timing(LoopPhase::WebSocket);
     webserver.broadcastStatus();
   }
   {
@@ -3005,11 +3098,13 @@ void loop() {
     const bool gateAlive = hb != 0 && (millis() - hb) < 2000;
     const uint16_t port = (config.deviceConfig.webPort >= 1 && config.deviceConfig.webPort <= 65535)
                             ? (uint16_t)config.deviceConfig.webPort : 80u;
+    ScopedLoopTiming timing(LoopPhase::OtaGuard);
     otaGuardLoop(WiFiManager.isConnected(), gateAlive, port);
   }
   static uint32_t lastWebMaintenanceMs = 0;
   if (now - lastWebMaintenanceMs >= 250) {
     lastWebMaintenanceMs = now;
+    ScopedLoopTiming timing(LoopPhase::WebMaintenance);
     webserver.maintenance();
   }
   drainEventQueue();
